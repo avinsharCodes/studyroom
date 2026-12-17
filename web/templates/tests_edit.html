@@ -1,0 +1,165 @@
+{{define "content"}}
+{{if .IsNew}}
+<h1>Create New Test</h1>
+<p class="muted">Create a starter test with default questions, then customize prompts, types, and audio on the edit screen.</p>
+<form method="post" action="/tests/new" class="panel" style="max-width:640px;">
+  <div class="field">
+    <label for="title">Test Title</label>
+    <input id="title" name="title" type="text" required placeholder="e.g., Weekly Practice Set #1">
+  </div>
+  <div class="grid-2">
+    <div class="field">
+      <label for="subject">Subject</label>
+      <input id="subject" name="subject" type="text" placeholder="e.g., Japanese, Math, Cloud">
+    </div>
+    <div class="field">
+      <label for="section_title">First Section Title</label>
+      <input id="section_title" name="section_title" type="text" value="Section 1">
+    </div>
+  </div>
+  <div class="grid-2">
+    <div class="field">
+      <label for="question_count">Initial MCQ Questions</label>
+      <input id="question_count" name="question_count" type="number" min="1" max="50" value="5">
+    </div>
+    <div class="field">
+      <label for="duration_minutes">Section Timer (minutes, 0 = untimed)</label>
+      <input id="duration_minutes" name="duration_minutes" type="number" min="0" max="300" value="15">
+    </div>
+  </div>
+  <div class="field">
+    <label for="description">Description</label>
+    <textarea id="description" name="description" rows="2"></textarea>
+  </div>
+  <div class="field">
+    <label class="check-row"><input type="checkbox" name="allow_section_jump" value="1" checked> Allow jumping freely between sections</label>
+  </div>
+  <div class="field">
+    <label class="check-row"><input type="checkbox" name="lock_on_select" value="1"> Strict Exam Mode: lock each answer once selected (cannot be changed)</label>
+  </div>
+  <div class="field">
+    <label class="check-row"><input type="checkbox" name="is_public" value="1"> List in Public Test Library</label>
+  </div>
+  <button type="submit" class="btn btn-primary">Create &amp; Edit Questions</button>
+</form>
+{{else}}
+
+{{if .Created}}<div class="alert alert-success">Test saved! Share take link <code>/t/{{.Test.ID}}</code> with anyone, or bookmark your Edit Reclaim URL below.</div>{{end}}
+{{if .Saved}}<div class="alert alert-success">Changes saved.</div>{{end}}
+{{if .Error}}<div class="alert alert-error">{{.Error}}</div>{{end}}
+
+<div class="panel" style="margin-bottom:1.25rem;">
+  <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
+    <div>
+      <h1 style="margin:0;">{{.Test.Title}}</h1>
+      <p class="muted" style="margin:0.25rem 0 0;">Test ID: <code class="mono">{{.Test.ID}}</code> · {{if .Test.IsPublic}}Public{{else}}Unlisted (link only){{end}}</p>
+    </div>
+    <div class="btn-row">
+      <a href="/t/{{.Test.ID}}" class="btn btn-primary">Open Simulator (/t/{{.Test.ID}})</a>
+      <button type="button" class="btn btn-secondary" onclick="studyCopyText(window.location.origin + '/t/{{.Test.ID}}', 'Share link copied')">Copy Share Link</button>
+      <a href="/api/tests/{{.Test.ID}}/export" class="btn btn-ghost">Export JSON</a>
+    </div>
+  </div>
+  {{if .EditToken}}
+  <div class="panel-subtle" style="margin-top:0.9rem;">
+    <div style="font-size:0.86rem; font-weight:600;">Creator Edit Reclaim Link (save this if switching browsers):</div>
+    <div class="btn-row" style="margin-top:0.35rem;">
+      <code class="mono" style="font-size:0.82rem; word-break:break-all;">/tests/{{.Test.ID}}/edit?edit_token={{.EditToken}}</code>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="studyCopyText(window.location.origin + '/tests/{{.Test.ID}}/edit?edit_token={{.EditToken}}', 'Edit link copied')">Copy Edit Link</button>
+    </div>
+  </div>
+  {{end}}
+</div>
+
+<div class="grid-2">
+  <section class="panel">
+    <h2>Add Question</h2>
+    <form method="post" action="/tests/{{.Test.ID}}/add-question">
+      <div class="grid-2">
+        <div class="field">
+          <label for="section_index">Target Section</label>
+          <select id="section_index" name="section_index">
+            {{range $i, $sec := .Test.Definition.Sections}}
+            <option value="{{$i}}">{{$sec.Title}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="q_type">Question Type</label>
+          <select id="q_type" name="q_type">
+            <option value="mcq">MCQ</option>
+            <option value="numeric">Numeric</option>
+            <option value="text">Short Text</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="passage">Optional Reading Passage</label>
+        <textarea id="passage" name="passage" rows="2"></textarea>
+      </div>
+      <div class="field">
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" name="prompt" rows="3" required></textarea>
+      </div>
+      <div class="field">
+        <label for="options">MCQ Options (one per line, ignored for numeric/text)</label>
+        <textarea id="options" name="options" rows="4" placeholder="Option 1&#10;Option 2&#10;Option 3&#10;Option 4"></textarea>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="correct_answer">Correct Answer (1-based index for MCQ, value for numeric/text)</label>
+          <input id="correct_answer" name="correct_answer" type="text" required placeholder="e.g., 2">
+        </div>
+        <div class="field">
+          <label for="points">Points</label>
+          <input id="points" name="points" type="number" step="0.5" min="0.5" value="1">
+        </div>
+      </div>
+      <div class="field">
+        <label for="explanation">Explanation (shown after completion)</label>
+        <input id="explanation" name="explanation" type="text">
+      </div>
+      <button type="submit" class="btn btn-primary">Append Question</button>
+    </form>
+
+    <hr style="border:0; border-top:1px solid var(--border); margin:1.25rem 0;">
+
+    <h2>Upload Audio Clip (Max 25 MB)</h2>
+    <form method="post" action="/tests/{{.Test.ID}}/audio" enctype="multipart/form-data">
+      <div class="field">
+        <label for="audio_section">Attach to Section</label>
+        <select id="audio_section" name="section_id">
+          {{range .Test.Definition.Sections}}
+          <option value="{{.ID}}">{{.Title}}{{if .AudioURL}} (has audio){{end}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="audio_file">Audio File (.mp3, .wav, .m4a, .ogg)</label>
+        <input id="audio_file" name="audio" type="file" accept=".mp3,.wav,.m4a,.ogg" required>
+      </div>
+      <button type="submit" class="btn btn-secondary">Upload &amp; Attach Audio</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Edit Full Test JSON</h2>
+    <form method="post" action="/tests/{{.Test.ID}}/edit">
+      <div class="field">
+        <label class="check-row">
+          <input type="checkbox" name="is_public" value="1" {{if .Test.IsPublic}}checked{{end}}>
+          List in Public Test Library
+        </label>
+      </div>
+      <div class="field">
+        <label for="edit_json_payload">TestDefinition v1.0 JSON</label>
+        <textarea id="edit_json_payload" name="json_payload" class="mono" rows="24" required>{{.JSONPretty}}</textarea>
+      </div>
+      <button type="submit" class="btn btn-primary">Save JSON Changes</button>
+    </form>
+  </section>
+</div>
+
+<script src="/static/js/exam.js" defer></script>
+{{end}}
+{{end}}

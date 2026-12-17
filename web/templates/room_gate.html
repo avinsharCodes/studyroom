@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="panel" style="max-width:480px; margin:1.5rem auto;">
+  <h1>Join {{.Room.Title}}</h1>
+  <p class="muted">Room Code: <code class="mono">{{.Room.Code}}</code></p>
+
+  {{if .Error}}
+  <div class="alert alert-error">{{.Error}}</div>
+  {{end}}
+
+  <form method="post" action="/r/{{.Room.Code}}/join">
+    <div class="field">
+      <label for="display_name">Your Display Name</label>
+      <input id="display_name" name="display_name" type="text" required value="{{.LastName}}" placeholder="e.g., Priya">
+    </div>
+    <div class="field">
+      <label for="pin">Room PIN</label>
+      <input id="pin" name="pin" type="password" required placeholder="Enter Room PIN" autofocus>
+    </div>
+    <button type="submit" class="btn btn-primary" style="width:100%;">Request Entry</button>
+  </form>
+</div>
+{{end}}

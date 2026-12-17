@@ -1,0 +1,133 @@
+{{define "room_stage.html"}}
+{{if .IsPartial}}
+<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+<div id="share-controls" hx-swap-oob="true" class="btn-row">
+  {{if .IsPresenter}}
+  <button type="button" id="btn-share-start" class="btn btn-primary btn-sm">Share Screen</button>
+  <button type="button" id="btn-share-stop" class="btn btn-danger btn-sm" style="display:none;">Stop Sharing</button>
+  {{end}}
+  <button type="button" id="btn-screen-zoom" class="btn btn-ghost btn-sm">Fit / Fill</button>
+  <button type="button" id="btn-screen-fullscreen" class="btn btn-ghost btn-sm">Fullscreen</button>
+</div>
+{{end}}
+{{if and (eq .Room.Mode "test") .ActiveTest}}
+  <div class="panel-subtle" style="margin-bottom:0.85rem;">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+      <div>
+        <strong>{{.ActiveTest.Title}}</strong>
+        {{if .ActiveTest.Definition.Config.AllowSectionJump}}
+          <span class="muted tabular" style="font-size:0.86rem;"> · All {{len .ActiveTest.Definition.Sections}} Section(s) Open</span>
+        {{else}}
+          <span class="muted tabular" style="font-size:0.86rem;"> · Section {{add1 .Room.ActiveSectionIndex}} of {{len .ActiveTest.Definition.Sections}}</span>
+        {{end}}
+      </div>
+      {{if and .IsHost (eq .Room.Phase "active")}}
+        {{if .ActiveTest.Definition.Config.AllowSectionJump}}
+        <button type="button" class="btn btn-secondary btn-sm"
+          hx-post="/r/{{.Room.Code}}/reveal"
+          hx-target="#answer-sheet-pane"
+          hx-swap="innerHTML">Finish &amp; Reveal Test</button>
+        {{else}}
+        <button type="button" class="btn btn-secondary btn-sm"
+          hx-post="/r/{{.Room.Code}}/advance-section"
+          hx-target="#room-stage-body"
+          hx-swap="innerHTML">
+          {{if lt (add1 .Room.ActiveSectionIndex) (len .ActiveTest.Definition.Sections)}}Advance to Next Section{{else}}Finish &amp; Reveal Test{{end}}
+        </button>
+        {{end}}
+      {{end}}
+    </div>
+  </div>
+
+  {{range $sec := .VisibleSections}}
+  <div style="margin-bottom:1rem;">
+    <h3 style="margin:0 0 0.5rem;">{{$sec.Title}}</h3>
+    {{if $sec.AudioURL}}
+      <audio controls src="{{$sec.AudioURL}}" {{if gt $sec.MaxAudioPlays 0}}data-max-plays="{{$sec.MaxAudioPlays}}"{{end}} style="width:100%; margin-bottom:0.75rem;"></audio>
+    {{end}}
+
+    {{range $q := $sec.Questions}}
+    <div class="sheet-row">
+      {{if $q.Passage}}<div class="passage-box">{{$q.Passage}}</div>{{end}}
+      {{if $q.AudioURL}}
+        <audio controls src="{{$q.AudioURL}}" {{if gt $q.MaxAudioPlays 0}}data-max-plays="{{$q.MaxAudioPlays}}"{{end}} style="width:100%; margin-bottom:0.5rem;"></audio>
+      {{end}}
+      <div style="font-weight:600; margin-bottom:0.35rem;"><span class="badge">{{$q.ID}}</span> <span style="white-space:pre-wrap;">{{$q.Prompt}}</span></div>
+      {{if eq $q.Type "mcq"}}
+        <ol style="margin:0.25rem 0 0 1.25rem; padding:0; font-size:0.92rem;">
+          {{range $q.Options}}<li>{{.}}</li>{{end}}
+        </ol>
+      {{end}}
+      {{if eq $.Room.Phase "revealed"}}
+        <div class="panel-subtle" style="margin-top:0.5rem; font-size:0.86rem;">
+          <strong>Official Answer:</strong> {{$q.CorrectAnswer.Display}}
+          {{if $q.Explanation}}<div class="muted">{{$q.Explanation}}</div>{{end}}
+        </div>
+      {{end}}
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+{{else}}
+  <div class="panel-subtle" style="margin-bottom:0.85rem;">
+    <strong>Screen-Share Study Mode</strong>
+    <p class="muted" style="margin:0.25rem 0 0; font-size:0.9rem;">Follow the shared screen above and record your answers privately on the right. Nobody sees others' picks until the host clicks Reveal.</p>
+  </div>
+{{end}}
+
+{{if .IsHost}}
+<details class="panel-subtle" style="margin-top:0.75rem;">
+  <summary>Host Session Controls (Switch Mode / Sheet Setup / Launch AI Test)</summary>
+  <div class="grid-2" style="margin-top:0.75rem; gap:0.85rem;">
+    <form hx-post="/r/{{.Room.Code}}/config-sheet" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
+      <h4 style="margin-top:0;">Configure Screen Answer Sheet</h4>
+      <div class="grid-3">
+        <div class="field"><label>Start Q#</label><input type="number" name="start_number" min="1" value="{{.Room.Sheet.StartNumber}}"></div>
+        <div class="field"><label>Count</label><input type="number" name="question_count" min="1" max="200" value="{{len .Room.Sheet.Questions}}"></div>
+        <div class="field"><label>Timer (m)</label><input type="number" name="timer_minutes" min="0" value="0"></div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Default Answer Type</label>
+          <select name="default_style">
+            <option value="mcq_numbers" {{if eq .Room.Sheet.DefaultStyle "mcq_numbers"}}selected{{end}}>MCQ: Numbers (1, 2, 3...)</option>
+            <option value="mcq_letters" {{if eq .Room.Sheet.DefaultStyle "mcq_letters"}}selected{{end}}>MCQ: Letters (A, B, C...)</option>
+            <option value="true_false" {{if eq .Room.Sheet.DefaultStyle "true_false"}}selected{{end}}>True / False</option>
+            <option value="numeric" {{if eq .Room.Sheet.DefaultStyle "numeric"}}selected{{end}}>Numeric</option>
+            <option value="text" {{if eq .Room.Sheet.DefaultStyle "text"}}selected{{end}}>Short Text</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>MCQ Options (2–26)</label>
+          <input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}">
+        </div>
+      </div>
+      <div class="field">
+        <label class="check-row">
+          <input type="checkbox" name="lock_on_select" value="1" {{if .Room.Sheet.LockOnSelect}}checked{{end}}>
+          Strict Exam: lock each answer once selected
+        </label>
+      </div>
+      <div class="field">
+        <label>Optional Answer Key (leave blank to enter at the end)</label>
+        <input type="text" name="answer_key" placeholder="Optional: 1:2, 2:4...">
+      </div>
+      <button type="submit" class="btn btn-secondary btn-sm">Apply Sheet &amp; Start Round</button>
+    </form>
+
+    <form hx-post="/r/{{.Room.Code}}/start-test" hx-target="#room-stage-body" hx-swap="innerHTML">
+      <h4 style="margin-top:0;">Launch Structured / AI Test</h4>
+      <div class="field">
+        <label>Pick Saved or Public Test (or paste ID / URL)</label>
+        <input list="room-test-options" name="test_id" placeholder="Select or paste test ID (e.g. sample-lang)" required>
+        <datalist id="room-test-options">
+          {{range .MyTests}}<option value="{{.ID}}">[My Test] {{.Title}}</option>{{end}}
+          {{range .PublicTests}}<option value="{{.ID}}">{{.Title}}</option>{{end}}
+        </datalist>
+      </div>
+      <button type="submit" class="btn btn-primary btn-sm">Start Test Round</button>
+    </form>
+  </div>
+</details>
+{{end}}
+{{end}}

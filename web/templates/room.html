@@ -1,0 +1,103 @@
+{{define "content"}}
+<div id="room-app"
+     data-room-code="{{.Room.Code}}"
+     data-viewer-id="{{.Viewer.ID}}"
+     data-ice-servers="{{.ICEServersJSON}}">
+
+  <div class="room-header">
+    <div>
+      <div style="display:flex; align-items:center; gap:0.55rem; flex-wrap:wrap;">
+        <h1 style="margin:0; font-size:1.3rem;">{{.Room.Title}}</h1>
+        <span class="badge mono">{{.Room.Code}}</span>
+        <span id="ws-status" class="badge badge-success">Connecting...</span>
+      </div>
+      <div class="muted" style="font-size:0.84rem; margin-top:0.2rem;">
+        You: <strong>{{.Viewer.DisplayName}}</strong> ({{.Viewer.Role}}) · Round <span class="tabular">{{.Room.RoundNumber}}</span>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <span id="room-timer" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="studyCopyText(window.location.origin + '/r/{{.Room.Code}}', 'Room invite link copied')">Copy Invite Link</button>
+      {{if .IsHost}}
+      <form hx-post="/r/{{.Room.Code}}/auto-admit" hx-target="#waiting-list-box" hx-swap="innerHTML" style="display:inline-flex; align-items:center; gap:0.35rem;">
+        <label class="check-row" style="font-size:0.82rem;">
+          <input type="checkbox" name="auto_admit" value="1" {{if .Room.AutoAdmit}}checked{{end}} onchange="this.form.requestSubmit()">
+          Auto-admit with PIN
+        </label>
+      </form>
+      <form method="post" action="/r/{{.Room.Code}}/close" onsubmit="return confirm('End and close this room for all members?');" style="display:inline;">
+        <button type="submit" class="btn btn-danger btn-sm">End Room</button>
+      </form>
+      {{end}}
+    </div>
+  </div>
+
+  {{if .IsHost}}
+  <div id="waiting-list-box">
+    {{template "waiting_list.html" .}}
+  </div>
+  {{end}}
+
+  <div id="participants-bar" style="margin-bottom:1.25rem;">
+    {{template "participants_bar.html" .}}
+  </div>
+
+  <div class="room-layout">
+    <section class="stage-box">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;">
+        <h2 style="margin:0;">Shared Stage</h2>
+        <div id="share-controls" class="btn-row">
+          {{if .IsPresenter}}
+          <button type="button" id="btn-share-start" class="btn btn-primary btn-sm">Share Screen</button>
+          <button type="button" id="btn-share-stop" class="btn btn-danger btn-sm" style="display:none;">Stop Sharing</button>
+          {{end}}
+          <button type="button" id="btn-screen-zoom" class="btn btn-ghost btn-sm">Fit / Fill</button>
+          <button type="button" id="btn-screen-fullscreen" class="btn btn-ghost btn-sm">Fullscreen</button>
+        </div>
+      </div>
+
+      <div id="screen-video-wrap" class="screen-video-wrap">
+        <video id="screen-video" autoplay playsinline style="display:none;"></video>
+        <div id="screen-placeholder" class="screen-placeholder">
+          {{if .IsPresenter}}
+            Click <strong>Share Screen</strong> above to show a textbook, PDF, or browser tab to your group.
+          {{else}}
+            Waiting for the presenter to share their screen (or use Structured Test Mode below).
+          {{end}}
+        </div>
+      </div>
+
+      <div id="room-stage-body">
+        {{template "room_stage.html" .}}
+      </div>
+    </section>
+
+    <aside class="panel{{if .SheetIsRevealed}} is-revealed{{end}}" id="answer-sheet-pane" style="--opt-cols: {{.SheetOptCols}};">
+      {{if eq .Room.Phase "revealed"}}
+        {{template "reveal_matrix.html" .}}
+      {{else}}
+        {{template "answer_sheet.html" .}}
+      {{end}}
+    </aside>
+  </div>
+
+  {{if .History}}
+  <details class="panel" style="margin-top:1rem;">
+    <summary>Completed Round History ({{len .History}})</summary>
+    <div id="round-history-box" style="margin-top:0.75rem;">
+      {{range .History}}
+      <div class="panel-subtle" style="margin-bottom:0.45rem; font-size:0.88rem;">
+        <strong>Round {{.RoundNumber}}</strong> · {{.SubmittedAnswers}} submitted answers · {{.Participants}} participant(s)
+      </div>
+      {{end}}
+    </div>
+  </details>
+  {{else}}
+  <div id="round-history-box" style="display:none;"></div>
+  {{end}}
+</div>
+
+<script src="/static/js/exam.js" defer></script>
+<script src="/static/js/webrtc.js" defer></script>
+{{end}}

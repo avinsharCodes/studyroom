@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="panel" style="max-width:520px; margin:2rem auto; text-align:center;">
+  <h1>{{.Room.Title}}</h1>
+  <p class="muted">Room Code: <code class="mono">{{.Room.Code}}</code></p>
+  <div class="alert alert-info">This study room has been closed by the host.</div>
+  <div class="btn-row" style="justify-content:center;">
+    <a href="/" class="btn btn-primary">Back to Home</a>
+    <a href="/tests" class="btn btn-secondary">Browse Tests</a>
+  </div>
+</div>
+{{end}}

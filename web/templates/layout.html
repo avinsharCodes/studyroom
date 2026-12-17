@@ -1,0 +1,88 @@
+{{define "layout.html"}}<!DOCTYPE html>
+<html lang="en" data-theme="light" translate="no" class="notranslate">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google" content="notranslate">
+  <title>{{if .Title}}{{.Title}} — StudyRoom{{else}}StudyRoom{{end}}</title>
+  <script data-sr-inline="1">
+    (function () {
+      try {
+        var saved = localStorage.getItem("sr-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "dark" || saved === "light" ? saved : (prefersDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="/static/js/htmx.min.js" defer></script>
+  <script src="/static/js/hardening.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+            <path d="M9 8h6M9 12h4"/>
+          </svg>
+        </span>
+        <span>StudyRoom</span>
+      </a>
+      <nav class="topnav" aria-label="Main Navigation">
+        <a href="/" class="nav-link{{if eq .ActiveNav "home"}} is-active{{end}}">Rooms</a>
+        <a href="/tests" class="nav-link{{if eq .ActiveNav "tests"}} is-active{{end}}">Tests</a>
+        <a href="/tests/import" class="nav-link{{if eq .ActiveNav "import"}} is-active{{end}}">AI Import</a>
+        <a href="/tests/new" class="nav-link{{if eq .ActiveNav "new"}} is-active{{end}}">Create Test</a>
+      </nav>
+      <div class="topbar-actions">
+        <button type="button" id="theme-toggle" class="btn btn-ghost btn-icon" aria-label="Toggle dark or light theme" title="Toggle theme">
+          <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+          <span class="theme-label">Theme</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-shell{{if .FullWidth}} page-shell-wide{{end}}">
+    {{template "content" .}}
+  </main>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script data-sr-inline="1">
+    (function () {
+      function applyTheme(next) {
+        document.documentElement.setAttribute("data-theme", next);
+        try { localStorage.setItem("sr-theme", next); } catch (e) {}
+        var btn = document.getElementById("theme-toggle");
+        if (btn) {
+          var label = btn.querySelector(".theme-label");
+          if (label) label.textContent = next === "dark" ? "Light" : "Dark";
+        }
+      }
+      document.addEventListener("DOMContentLoaded", function () {
+        var current = document.documentElement.getAttribute("data-theme") || "light";
+        applyTheme(current);
+        var btn = document.getElementById("theme-toggle");
+        if (btn) {
+          btn.addEventListener("click", function () {
+            var cur = document.documentElement.getAttribute("data-theme") || "light";
+            applyTheme(cur === "dark" ? "light" : "dark");
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+{{end}}
+{{define "content"}}{{end}}

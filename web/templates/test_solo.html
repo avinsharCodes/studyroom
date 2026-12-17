@@ -1,0 +1,156 @@
+{{define "content"}}
+{{if .Result}}
+<div class="panel" style="margin-bottom:1.25rem;">
+  <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:0.75rem;">
+    <div>
+      <h1 style="margin:0;">{{.Test.Title}} — Results</h1>
+      <p class="muted" style="margin:0.25rem 0 0;">Learner: {{.TakerName}} · Correct: <span class="tabular">{{.Result.CorrectCount}} / {{.Result.TotalCount}}</span></p>
+    </div>
+    <div class="btn-row">
+      <span class="badge badge-accent tabular" style="font-size:1rem; padding:0.35rem 0.85rem;">Score: {{.Result.Score}} / {{.Result.MaxScore}}</span>
+      <a href="/t/{{.Test.ID}}" class="btn btn-secondary btn-sm">Retake Test</a>
+    </div>
+  </div>
+</div>
+
+{{range $i, $qr := .Result.Questions}}
+<div class="panel" style="margin-bottom:0.85rem;">
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.45rem;">
+    <strong class="tabular">Q{{add1 $i}}</strong>
+    {{if $qr.IsCorrect}}
+      <span class="badge badge-success">Correct (+{{$qr.PointsEarned}})</span>
+    {{else}}
+      <span class="badge badge-danger">Incorrect (0 / {{$qr.MaxPoints}})</span>
+    {{end}}
+  </div>
+  <p style="white-space:pre-wrap;">{{$qr.Prompt}}</p>
+  <div class="grid-2" style="gap:0.75rem; font-size:0.92rem;">
+    <div class="panel-subtle"><strong>Your Answer:</strong> {{if $qr.Submitted}}{{$qr.Submitted}}{{else}}<span class="muted">Blank</span>{{end}}</div>
+    <div class="panel-subtle"><strong>Official Answer:</strong> {{$qr.CorrectAnswer}}</div>
+  </div>
+  {{if $qr.Explanation}}
+  <p class="muted" style="margin-top:0.6rem; margin-bottom:0; font-size:0.9rem;"><strong>Explanation:</strong> {{$qr.Explanation}}</p>
+  {{end}}
+</div>
+{{end}}
+
+{{else}}
+<div class="room-header">
+  <div>
+    <h1 style="margin:0; font-size:1.3rem;">{{.Test.Title}}</h1>
+    <span class="muted" style="font-size:0.88rem;">{{if .Test.Subject}}{{.Test.Subject}} · {{end}}{{.Test.Definition.TotalQuestions}} questions</span>
+  </div>
+  <div class="btn-row">
+    <span id="sim-timer" class="badge badge-accent tabular" style="font-size:0.95rem; padding:0.32rem 0.75rem;">--:--</span>
+    {{if .Untimed}}
+      <a href="/t/{{.Test.ID}}" class="btn btn-ghost btn-sm">Switch to Timed</a>
+    {{else}}
+      <a href="/t/{{.Test.ID}}?mode=untimed" class="btn btn-ghost btn-sm">Practice Untimed</a>
+    {{end}}
+  </div>
+</div>
+
+<form id="solo-exam-form" method="post" action="/t/{{.Test.ID}}/submit">
+  <input type="hidden" name="started_at" value="{{.StartedAt}}">
+  <div class="sim-grid">
+    <div>
+      {{range $si, $sec := .Test.Definition.Sections}}
+      <div class="sim-section" data-duration="{{$sec.DurationSeconds}}">
+        <div class="panel" style="margin-bottom:0.9rem;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+            <h2 style="margin:0;">{{$sec.Title}}</h2>
+            <span class="badge tabular">{{formatDur $sec.DurationSeconds}}</span>
+          </div>
+          {{if $sec.AudioURL}}
+          <div style="margin-top:0.65rem;">
+            <audio controls src="{{$sec.AudioURL}}" {{if gt $sec.MaxAudioPlays 0}}data-max-plays="{{$sec.MaxAudioPlays}}"{{end}} style="width:100%;"></audio>
+          </div>
+          {{end}}
+        </div>
+
+        {{range $qi, $q := $sec.Questions}}
+        <div class="panel sim-question" data-qid="{{$q.ID}}" style="margin-bottom:0.9rem;">
+          {{if $q.Passage}}
+          <div class="passage-box">{{$q.Passage}}</div>
+          {{end}}
+          {{if $q.AudioURL}}
+          <div style="margin-bottom:0.75rem;">
+            <audio controls src="{{$q.AudioURL}}" {{if gt $q.MaxAudioPlays 0}}data-max-plays="{{$q.MaxAudioPlays}}"{{end}} style="width:100%;"></audio>
+          </div>
+          {{end}}
+
+          <div data-q-head style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.55rem;">
+            <span class="badge">{{$q.ID}} · {{$q.Points}} pt(s)</span>
+            <div class="btn-row">
+              {{if $.Test.Definition.Config.LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
+              <button type="button" class="btn btn-ghost btn-sm" data-flag-btn>Flag for Review</button>
+            </div>
+          </div>
+          <p style="font-size:1.03rem; font-weight:500; white-space:pre-wrap;">{{$q.Prompt}}</p>
+
+          {{if eq $q.Type "mcq"}}
+            {{range $oi, $opt := $q.Options}}
+            <label class="exam-option">
+              <input type="radio" name="ans_{{$q.ID}}" value="{{add1 $oi}}">
+              <span><strong class="tabular">{{add1 $oi}}.</strong> {{$opt}}</span>
+            </label>
+            {{end}}
+          {{else if eq $q.Type "numeric"}}
+            <div style="display:flex; gap:0.5rem;">
+              <input type="number" step="any" name="ans_{{$q.ID}}" placeholder="Enter numeric answer...">
+              {{if $.Test.Definition.Config.LockOnSelect}}
+              <button type="button" class="btn btn-secondary btn-sm" data-lock-text-btn>Lock Answer</button>
+              {{end}}
+            </div>
+          {{else}}
+            <div style="display:flex; gap:0.5rem;">
+              <input type="text" name="ans_{{$q.ID}}" placeholder="Type your answer...">
+              {{if $.Test.Definition.Config.LockOnSelect}}
+              <button type="button" class="btn btn-secondary btn-sm" data-lock-text-btn>Lock Answer</button>
+              {{end}}
+            </div>
+          {{end}}
+
+          <div class="btn-row" style="justify-content:space-between; margin-top:1rem;">
+            <button type="button" class="btn btn-secondary" data-nav="prev">Previous (P)</button>
+            <button type="button" class="btn btn-secondary" data-nav="next">Next (N)</button>
+          </div>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+    </div>
+
+    <aside class="panel">
+      <div class="field">
+        <label for="taker_name">Your Name</label>
+        <input id="taker_name" name="taker_name" type="text" placeholder="Solo Learner" value="Solo Learner">
+      </div>
+      <h3>Question Navigator</h3>
+      <div class="nav-pills" style="margin-bottom:1rem;">
+        {{range $si, $sec := .Test.Definition.Sections}}
+          {{range $qi, $q := $sec.Questions}}
+          <button type="button" class="q-pill tabular">{{$q.ID}}</button>
+          {{end}}
+        {{end}}
+      </div>
+      <p class="muted" style="font-size:0.8rem;">Shortcuts: <code>1–9</code> select choice · <code>N</code>/<code>P</code> move</p>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Submit &amp; Grade Test</button>
+    </aside>
+  </div>
+</form>
+
+<script src="/static/js/exam.js" defer></script>
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    if (window.initSoloSimulator) {
+      window.initSoloSimulator({
+        allowSectionJump: {{.Test.Definition.Config.AllowSectionJump}},
+        untimed: {{.Untimed}},
+        lockOnSelect: {{.Test.Definition.Config.LockOnSelect}}
+      });
+    }
+  });
+</script>
+{{end}}
+{{end}}

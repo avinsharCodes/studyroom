@@ -1,0 +1,21 @@
+{{define "test_preview.html"}}
+{{if .Error}}
+<div class="alert alert-error"><strong>Validation Error:</strong> {{.Error}}</div>
+{{else if .Def}}
+<div class="alert alert-success">
+  <strong>Valid TestDefinition v1.0:</strong> {{.Def.Title}} ({{len .Def.Sections}} section(s), {{.Def.TotalQuestions}} question(s), {{formatDur .Def.TotalDurationSeconds}})
+</div>
+<div class="panel-subtle">
+  {{range .Def.Sections}}
+  <div style="margin-bottom:0.6rem;">
+    <strong>{{.Title}}</strong> <span class="muted tabular">({{len .Questions}} Qs · {{formatDur .DurationSeconds}})</span>
+    <ul style="margin:0.35rem 0 0 1.25rem; padding:0;">
+      {{range .Questions}}
+      <li style="font-size:0.88rem;"><code>{{.ID}}</code> [{{.Type}}] {{.Prompt}}</li>
+      {{end}}
+    </ul>
+  </div>
+  {{end}}
+</div>
+{{end}}
+{{end}}

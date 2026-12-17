@@ -1,0 +1,136 @@
+{{define "answer_sheet.html"}}
+<div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="false" hidden></div>
+{{if .IsPartial}}
+<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+{{end}}
+<div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+  <h2 style="margin:0;">Your Answer Sheet</h2>
+  <div class="btn-row">
+    {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
+    <span class="badge">Blind Mode</span>
+  </div>
+</div>
+
+<form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
+  {{if and (eq .Room.Mode "test") .ActiveTest}}
+    {{range $sec := .VisibleSections}}
+      <div class="muted" style="font-size:0.82rem; font-weight:600; margin-bottom:0.4rem;">{{$sec.Title}}</div>
+      {{range $q := $sec.Questions}}
+      {{$cur := index $.MyAnswers $q.ID}}
+      {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+      <div class="sheet-row">
+        <div class="sheet-row-head">
+          <strong>{{$q.ID}}</strong>
+          <div class="btn-row">
+            {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
+            <span class="muted" style="font-size:0.78rem;">{{$q.Type}}</span>
+          </div>
+        </div>
+        {{if $isLocked}}<input type="hidden" name="q_{{$q.ID}}" value="{{$cur}}">{{end}}
+        {{if eq $q.Type "mcq"}}
+          <div class="mcq-options">
+            {{range $oi, $opt := $q.Options}}
+            {{$val := printf "%d" (add1 $oi)}}
+            <label class="mcq-chip">
+              <input type="radio" name="q_{{$q.ID}}" value="{{$val}}" {{if eq $cur $val}}checked{{end}} {{if $isLocked}}disabled{{end}}
+                hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
+                {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+              <span>{{add1 $oi}}</span>
+            </label>
+            {{end}}
+          </div>
+        {{else if eq $q.Type "numeric"}}
+          <div style="display:flex; gap:0.4rem;">
+            <input type="number" step="any" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
+            {{if and $.LockOnSelect (not $isLocked)}}
+            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+            {{end}}
+          </div>
+        {{else}}
+          <div style="display:flex; gap:0.4rem;">
+            <input type="text" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
+            {{if and $.LockOnSelect (not $isLocked)}}
+            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+            {{end}}
+          </div>
+        {{end}}
+      </div>
+      {{end}}
+    {{end}}
+  {{else}}
+    {{range $sq := .Room.Sheet.Questions}}
+    {{$cur := index $.MyAnswers $sq.Key}}
+    {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+    <div class="sheet-row">
+      <div class="sheet-row-head">
+        <strong class="tabular">{{$sq.Label}}</strong>
+        <div class="btn-row">
+          {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
+          {{if $.IsHost}}<span class="muted" style="font-size:0.76rem;">{{$sq.Type}}</span>{{end}}
+        </div>
+      </div>
+      {{if $isLocked}}<input type="hidden" name="q_{{$sq.Key}}" value="{{$cur}}">{{end}}
+      {{if eq $sq.Type "mcq"}}
+        <div class="mcq-options">
+          {{range $opt := $sq.Options}}
+          <label class="mcq-chip">
+            <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{end}}
+              hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
+              {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+            <span>{{$opt}}</span>
+          </label>
+          {{end}}
+        </div>
+      {{else if eq $sq.Type "numeric"}}
+        <div style="display:flex; gap:0.4rem;">
+          <input type="number" step="any" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
+          {{if and $.LockOnSelect (not $isLocked)}}
+          <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+          {{end}}
+        </div>
+      {{else}}
+        <div style="display:flex; gap:0.4rem;">
+          <input type="text" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
+          {{if and $.LockOnSelect (not $isLocked)}}
+          <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+          {{end}}
+        </div>
+      {{end}}
+    </div>
+    {{end}}
+  {{end}}
+
+  <div class="btn-row" style="margin-top:0.85rem;">
+    <button type="submit" class="btn btn-secondary" style="flex:1;">Save Draft</button>
+    <button type="submit" name="lock" value="1" class="btn btn-primary" style="flex:1;">Submit Final</button>
+  </div>
+</form>
+
+{{if and .IsHost (ne .Room.Mode "test")}}
+<details style="margin-top:0.9rem;">
+  <summary style="font-size:0.86rem;">Manage Questions (+ Add / Change Type)</summary>
+  <form hx-post="/r/{{.Room.Code}}/add-question" hx-target="#answer-sheet-pane" hx-swap="innerHTML" style="margin-top:0.55rem;" class="panel-subtle">
+    <div class="grid-3" style="gap:0.45rem;">
+      <input type="text" name="label" placeholder="Label (e.g. Q11)">
+      <select name="style">
+        <option value="mcq_numbers">MCQ Numbers</option>
+        <option value="mcq_letters">MCQ Letters</option>
+        <option value="true_false">True / False</option>
+        <option value="numeric">Numeric</option>
+        <option value="text">Short Text</option>
+      </select>
+      <input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}" title="MCQ option count">
+    </div>
+    <button type="submit" class="btn btn-secondary btn-sm" style="margin-top:0.45rem; width:100%;">+ Append Question</button>
+  </form>
+</details>
+{{end}}
+
+{{if .IsHost}}
+<hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
+<button type="button" class="btn btn-primary" style="width:100%;"
+  hx-post="/r/{{.Room.Code}}/reveal"
+  hx-target="#answer-sheet-pane"
+  hx-swap="innerHTML">Lock &amp; Reveal All Answers</button>
+{{end}}
+{{end}}

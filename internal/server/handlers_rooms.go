@@ -1,0 +1,1163 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"studyroom/internal/models"
+	"studyroom/internal/store"
+)
+
+func (s *Server) registerPageAndRoomRoutes() {
+	s.mux.HandleFunc("GET /", s.handleHome)
+	s.mux.HandleFunc("POST /rooms", s.handleCreateRoom)
+	s.mux.HandleFunc("GET /rooms/join", s.handleJoinRedirect)
+	s.mux.HandleFunc("GET /r/{code}", s.handleRoomPage)
+	s.mux.HandleFunc("POST /r/{code}/join", s.handleRoomJoin)
+	s.mux.HandleFunc("GET /r/{code}/waiting-status", s.handleRoomWaitingStatus)
+
+	s.mux.HandleFunc("POST /r/{code}/participants/{pid}/admit", s.handleParticipantAction("admitted"))
+	s.mux.HandleFunc("POST /r/{code}/participants/{pid}/deny", s.handleParticipantAction("denied"))
+	s.mux.HandleFunc("POST /r/{code}/participants/{pid}/kick", s.handleParticipantAction("kicked"))
+	s.mux.HandleFunc("POST /r/{code}/participants/{pid}/presenter", s.handleSetPresenter)
+	s.mux.HandleFunc("POST /r/{code}/auto-admit", s.handleToggleAutoAdmit)
+
+	s.mux.HandleFunc("POST /r/{code}/config-sheet", s.handleConfigSheet)
+	s.mux.HandleFunc("POST /r/{code}/add-question", s.handleRoomAddQuestion)
+	s.mux.HandleFunc("POST /r/{code}/update-question", s.handleRoomUpdateQuestion)
+	s.mux.HandleFunc("POST /r/{code}/start-test", s.handleStartTestRound)
+	s.mux.HandleFunc("POST /r/{code}/advance-section", s.handleAdvanceSection)
+	s.mux.HandleFunc("POST /r/{code}/answers", s.handleSaveRoomAnswers)
+	s.mux.HandleFunc("POST /r/{code}/reveal", s.handleRevealRound)
+	s.mux.HandleFunc("POST /r/{code}/answer-key", s.handleApplyAnswerKey)
+	s.mux.HandleFunc("POST /r/{code}/grade", s.handleToggleCellGrade)
+	s.mux.HandleFunc("POST /r/{code}/next-round", s.handleNextRound)
+	s.mux.HandleFunc("POST /r/{code}/close", s.handleCloseRoom)
+
+	s.mux.HandleFunc("GET /r/{code}/partials/waiting", s.handlePartialWaiting)
+	s.mux.HandleFunc("GET /r/{code}/partials/participants", s.handlePartialParticipants)
+	s.mux.HandleFunc("GET /r/{code}/partials/stage", s.handlePartialStage)
+	s.mux.HandleFunc("GET /r/{code}/partials/sheet", s.handlePartialSheet)
+	s.mux.HandleFunc("GET /r/{code}/partials/history", s.handlePartialHistory)
+
+	s.mux.HandleFunc("GET /ws/rooms/{code}", s.handleRoomWS)
+}
+
+func (s *Server) handleJoinRedirect(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("code")))
+	if code == "" {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/r/"+url.PathEscape(code), http.StatusSeeOther)
+}
+
+func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	title := strings.TrimSpace(r.FormValue("title"))
+	if title == "" {
+		title = "Study Group Room"
+	}
+	hostName := strings.TrimSpace(r.FormValue("host_name"))
+	if hostName == "" {
+		hostName = "Host"
+	}
+	pin := strings.TrimSpace(r.FormValue("pin"))
+	if pin == "" {
+		pin = "1234"
+	}
+	mode := r.FormValue("mode")
+	if mode != "test" {
+		mode = "screen"
+	}
+
+	startNum, _ := strconv.Atoi(r.FormValue("start_number"))
+	if startNum < 1 {
+		startNum = 1
+	}
+	qCount, _ := strconv.Atoi(r.FormValue("question_count"))
+	if qCount < 1 {
+		qCount = 10
+	}
+	defaultStyle := strings.TrimSpace(r.FormValue("default_style"))
+	if defaultStyle == "" {
+		defaultStyle = string(models.StyleMCQNumbers)
+	}
+	optCount, _ := strconv.Atoi(r.FormValue("option_count"))
+	if optCount < 2 {
+		optCount = 4
+	}
+	durMin, _ := strconv.Atoi(r.FormValue("timer_minutes"))
+	if durMin < 0 {
+		durMin = 0
+	}
+	lockOnSelect := r.FormValue("lock_on_select") == "1"
+	keyMap := models.ParseQuickAnswerKey(r.FormValue("answer_key"))
+	sheet := models.BuildDefaultSheet(startNum, qCount, defaultStyle, optCount, durMin*60, true, lockOnSelect, keyMap)
+
+	hostToken, err := models.RandomToken(16)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	sessToken, err := models.RandomToken(16)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	testID := strings.TrimSpace(r.FormValue("test_id"))
+	durSec := durMin * 60
+	if mode == "test" && testID != "" {
+		if rec, err := s.tests.GetByID(r.Context(), testID); err == nil && len(rec.Definition.Sections) > 0 {
+			if rec.Definition.Config.AllowSectionJump {
+				durSec = rec.Definition.TotalDurationSeconds()
+			} else {
+				durSec = rec.Definition.Sections[0].DurationSeconds
+			}
+		} else {
+			testID = ""
+		}
+	}
+
+	room, _, err := s.rooms.CreateRoom(r.Context(), store.CreateRoomInput{
+		Title:           title,
+		Mode:            mode,
+		PIN:             pin,
+		AutoAdmit:       r.FormValue("auto_admit") == "1",
+		HostName:        hostName,
+		HostTokenHash:   models.HashSecret(hostToken),
+		HostSessionHash: models.HashSecret(sessToken),
+		Sheet:           sheet,
+		ActiveTestID:    testID,
+		DurationSeconds: durSec,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if room.TimerEndsAt != nil {
+		s.hub.StartSectionTimer(room.Code, room.RoundNumber, 0, *room.TimerEndsAt)
+	}
+
+	SetRoomSessionCookie(w, r, room.Code, sessToken)
+	SetRoomHostCookie(w, r, room.Code, hostToken)
+	http.Redirect(w, r, "/r/"+room.Code+"?created=1", http.StatusSeeOther)
+}
+
+func (s *Server) handleRoomPage(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	room, err := s.rooms.GetRoom(r.Context(), code)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if room.IsClosed {
+		s.renderPage(w, http.StatusOK, "room_closed.html", map[string]any{
+			"Title":     "Room Closed — " + room.Title,
+			"ActiveNav": "home",
+			"Room":      room,
+		})
+		return
+	}
+
+	// Host reclaim via ?host_token=...
+	if reclaimTok := strings.TrimSpace(r.URL.Query().Get("host_token")); reclaimTok != "" {
+		if HasHostSecret(reclaimTok, room.HostTokenHash) {
+			SetRoomHostCookie(w, r, room.Code, reclaimTok)
+		}
+	}
+
+	p, ok := s.resolveRoomParticipant(r, room)
+	if !ok {
+		s.renderPage(w, http.StatusOK, "room_gate.html", map[string]any{
+			"Title":     "Join " + room.Title,
+			"ActiveNav": "home",
+			"Room":      room,
+		})
+		return
+	}
+
+	if p.Status == "pending" || p.Status == "denied" || p.Status == "kicked" {
+		s.renderPage(w, http.StatusOK, "room_waiting.html", map[string]any{
+			"Title":       "Waiting Room — " + room.Title,
+			"ActiveNav":   "home",
+			"Room":        room,
+			"Participant": p,
+		})
+		return
+	}
+
+	data, err := s.buildRoomViewData(r, room, p)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if r.URL.Query().Get("created") == "1" && p.Role == "host" {
+		data["HostReclaimToken"] = ReadRoomHostCookie(r, room.Code)
+	}
+	s.renderPage(w, http.StatusOK, "room.html", data)
+}
+
+func (s *Server) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	room, err := s.rooms.GetRoom(r.Context(), code)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	if room.IsClosed {
+		s.renderPage(w, http.StatusGone, "room_closed.html", map[string]any{
+			"Title":     "Room Closed — " + room.Title,
+			"ActiveNav": "home",
+			"Room":      room,
+		})
+		return
+	}
+
+	ip := clientIP(r, s.cfg.TrustProxy)
+	if !s.pinLimiter.Allow(ip, room.Code) {
+		s.renderPage(w, http.StatusTooManyRequests, "room_gate.html", map[string]any{
+			"Title":     "Join " + room.Title,
+			"ActiveNav": "home",
+			"Room":      room,
+			"Error":     "Too many incorrect PIN attempts. Please wait 5 minutes and try again.",
+		})
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("display_name"))
+	if name == "" {
+		name = "Study Member"
+	}
+	pin := strings.TrimSpace(r.FormValue("pin"))
+	if !models.VerifyPIN(room.Code, pin, room.PINHash) {
+		s.pinLimiter.RecordFailure(ip, room.Code)
+		s.renderPage(w, http.StatusUnauthorized, "room_gate.html", map[string]any{
+			"Title":     "Join " + room.Title,
+			"ActiveNav": "home",
+			"Room":      room,
+			"Error":     "Incorrect Room PIN.",
+			"LastName":  name,
+		})
+		return
+	}
+	s.pinLimiter.Reset(ip, room.Code)
+
+	rawSess := ReadRoomSessionCookie(r, room.Code)
+	if rawSess == "" {
+		rawSess, err = models.RandomToken(16)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	status := "pending"
+	if room.AutoAdmit {
+		status = "admitted"
+	}
+	p, err := s.rooms.CreateOrRefreshParticipant(r.Context(), room.Code, name, status, models.HashSecret(rawSess))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	SetRoomSessionCookie(w, r, room.Code, rawSess)
+	if p.Status == "pending" {
+		s.hub.NotifyWaitingUpdate(room.Code)
+	} else if p.Status == "admitted" {
+		s.hub.BroadcastSync(room.Code, "participants")
+	}
+	http.Redirect(w, r, "/r/"+room.Code, http.StatusSeeOther)
+}
+
+func (s *Server) handleRoomWaitingStatus(w http.ResponseWriter, r *http.Request) {
+	room, p, ok := s.requireParticipant(w, r, false)
+	if !ok {
+		return
+	}
+	if room.IsClosed {
+		w.Header().Set("HX-Redirect", "/r/"+room.Code)
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if p.Status == "admitted" {
+		w.Header().Set("HX-Redirect", "/r/"+room.Code)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if p.Status == "denied" || p.Status == "kicked" {
+		_, _ = fmt.Fprintf(w, `<div class="alert alert-error">Your access to this room was %s by the host.</div>`, htmlEscape(p.Status))
+		return
+	}
+	_, _ = fmt.Fprintf(w, `<div class="alert alert-info">Waiting for the host to admit <strong>%s</strong>...</div>`, htmlEscape(p.DisplayName))
+}
+
+func (s *Server) handleParticipantAction(targetStatus string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		room, _, ok := s.requireHost(w, r)
+		if !ok {
+			return
+		}
+		pid := r.PathValue("pid")
+		if err := s.rooms.SetParticipantStatus(r.Context(), room.Code, pid, targetStatus); err != nil {
+			http.Error(w, "participant not found", http.StatusNotFound)
+			return
+		}
+		if targetStatus == "kicked" || targetStatus == "denied" {
+			s.hub.KickParticipant(room.Code, pid, "removed by host")
+		}
+		s.hub.BroadcastSync(room.Code, "waiting", "participants", "sheet")
+		s.renderWaitingAndParticipants(w, r, room.Code)
+	}
+}
+
+func (s *Server) handleSetPresenter(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	pid := r.PathValue("pid")
+	if room.PresenterParticipantID != "" && room.PresenterParticipantID != pid {
+		s.hub.StopPresenterShare(room.Code, room.PresenterParticipantID)
+	}
+	if err := s.rooms.SetPresenter(r.Context(), room.Code, pid); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "participants", "stage")
+	updated, err := s.rooms.GetRoom(r.Context(), room.Code)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.renderParticipantsPartial(w, r.Context(), updated, host)
+}
+
+func (s *Server) handleToggleAutoAdmit(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	auto := r.FormValue("auto_admit") == "1"
+	if err := s.rooms.SetAutoAdmit(r.Context(), room.Code, auto); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "waiting")
+	s.renderWaitingAndParticipants(w, r, room.Code)
+}
+
+func (s *Server) handleConfigSheet(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	startNum, _ := strconv.Atoi(r.FormValue("start_number"))
+	qCount, _ := strconv.Atoi(r.FormValue("question_count"))
+	style := strings.TrimSpace(r.FormValue("default_style"))
+	optCount, _ := strconv.Atoi(r.FormValue("option_count"))
+	if optCount < 2 {
+		optCount = room.Sheet.OptionCount
+	}
+	if optCount < 2 {
+		optCount = 4
+	}
+	durMin, _ := strconv.Atoi(r.FormValue("timer_minutes"))
+	if durMin < 0 {
+		durMin = 0
+	}
+	allowEdit := r.FormValue("allow_edit") != "0"
+	lockOnSelect := r.FormValue("lock_on_select") == "1"
+	keyMap := models.ParseQuickAnswerKey(r.FormValue("answer_key"))
+	sheet := models.BuildDefaultSheet(startNum, qCount, style, optCount, durMin*60, allowEdit, lockOnSelect, keyMap)
+
+	var timerEnds *time.Time
+	if durMin > 0 {
+		t := time.Now().UTC().Add(time.Duration(durMin) * time.Minute)
+		timerEnds = &t
+	}
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, sheet, timerEnds, true); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if timerEnds != nil {
+		s.hub.StartSectionTimer(room.Code, room.RoundNumber, 0, *timerEnds)
+	} else {
+		s.hub.CancelTimer(room.Code)
+	}
+	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+	updatedRoom, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updatedRoom, host)
+}
+
+func (s *Server) handleRoomAddQuestion(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	style := strings.TrimSpace(r.FormValue("style"))
+	if style == "" {
+		style = room.Sheet.DefaultStyle
+	}
+	optCount, _ := strconv.Atoi(r.FormValue("option_count"))
+	if optCount < 2 {
+		optCount = room.Sheet.OptionCount
+	}
+	if optCount < 2 {
+		optCount = 4
+	}
+	qType, opts := models.OptionsForStyle(style, optCount)
+	nextIdx := room.Sheet.StartNumber + len(room.Sheet.Questions)
+	key := strconv.Itoa(nextIdx)
+	label := strings.TrimSpace(r.FormValue("label"))
+	if label == "" {
+		label = "Q" + key
+	}
+	pts, _ := strconv.ParseFloat(r.FormValue("points"), 64)
+	if pts <= 0 {
+		pts = 1
+	}
+
+	room.Sheet.Questions = append(room.Sheet.Questions, models.SheetQuestion{
+		Key:     key,
+		Label:   label,
+		Type:    qType,
+		Style:   style,
+		Options: opts,
+		Points:  pts,
+	})
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, room.Sheet, room.TimerEndsAt, false); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet")
+	s.renderSheetPartial(w, r, room, host)
+}
+
+func (s *Server) handleRoomUpdateQuestion(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	qKey := strings.TrimSpace(r.FormValue("q_key"))
+	style := strings.TrimSpace(r.FormValue("style"))
+	label := strings.TrimSpace(r.FormValue("label"))
+	optCount, _ := strconv.Atoi(r.FormValue("option_count"))
+	if optCount < 2 {
+		optCount = room.Sheet.OptionCount
+	}
+	qType, opts := models.OptionsForStyle(style, optCount)
+	for i := range room.Sheet.Questions {
+		if room.Sheet.Questions[i].Key == qKey {
+			if style != "" {
+				room.Sheet.Questions[i].Style = style
+				room.Sheet.Questions[i].Type = qType
+				room.Sheet.Questions[i].Options = opts
+			}
+			if label != "" {
+				room.Sheet.Questions[i].Label = label
+			}
+		}
+	}
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, room.Sheet, room.TimerEndsAt, false); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet")
+	s.renderSheetPartial(w, r, room, host)
+}
+
+func (s *Server) handleStartTestRound(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	testID := strings.TrimSpace(r.FormValue("test_id"))
+	// Also accept full /t/{id} URL pasted by host
+	if idx := strings.LastIndex(testID, "/t/"); idx >= 0 {
+		testID = strings.Trim(testID[idx+3:], "/")
+	}
+	rec, err := s.tests.GetByID(r.Context(), testID)
+	if err != nil {
+		http.Error(w, "test not found: "+testID, http.StatusNotFound)
+		return
+	}
+	dur := 0
+	if len(rec.Definition.Sections) > 0 {
+		if rec.Definition.Config.AllowSectionJump {
+			dur = rec.Definition.TotalDurationSeconds()
+		} else {
+			dur = rec.Definition.Sections[0].DurationSeconds
+		}
+	}
+	if err := s.rooms.StartNextRound(r.Context(), room.Code, "test", rec.ID, room.Sheet, dur); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	if updated.TimerEndsAt != nil {
+		s.hub.StartSectionTimer(updated.Code, updated.RoundNumber, 0, *updated.TimerEndsAt)
+	} else {
+		s.hub.CancelTimer(updated.Code)
+	}
+	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+	s.renderStagePartial(w, r, updated, host)
+}
+
+func (s *Server) handleAdvanceSection(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if room.Mode != "test" || room.ActiveTestID == "" {
+		http.Error(w, "room is not in active test mode", http.StatusBadRequest)
+		return
+	}
+	rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	nextDur := 0
+	if room.ActiveSectionIndex+1 < len(rec.Definition.Sections) {
+		nextDur = rec.Definition.Sections[room.ActiveSectionIndex+1].DurationSeconds
+	}
+	newPhase, newSec, okAdv, err := s.rooms.AdvanceSectionIfMatch(
+		r.Context(), room.Code, room.RoundNumber, room.ActiveSectionIndex, len(rec.Definition.Sections), nextDur, &rec.Definition,
+	)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if okAdv {
+		if newPhase == "active" && nextDur > 0 {
+			s.hub.StartSectionTimer(room.Code, room.RoundNumber, newSec, time.Now().UTC().Add(time.Duration(nextDur)*time.Second))
+		} else {
+			s.hub.CancelTimer(room.Code)
+		}
+		s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+	}
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderStagePartial(w, r, updated, host)
+}
+
+func (s *Server) handleSaveRoomAnswers(w http.ResponseWriter, r *http.Request) {
+	room, p, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	if room.Phase != "active" {
+		http.Error(w, "round is already locked", http.StatusConflict)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	lock := r.FormValue("lock") == "1"
+	lockOnSelect := room.Sheet.LockOnSelect
+	if room.Mode == "test" && room.ActiveTestID != "" {
+		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
+			lockOnSelect = rec.Definition.Config.LockOnSelect
+		}
+	}
+
+	for k, vals := range r.PostForm {
+		if strings.HasPrefix(k, "q_") && len(vals) > 0 {
+			qKey := strings.TrimPrefix(k, "q_")
+			if err := s.rooms.UpsertAnswer(r.Context(), room.Code, room.RoundNumber, p.ID, qKey, strings.TrimSpace(vals[0]), lock, lockOnSelect); err != nil {
+				if errors.Is(err, store.ErrAnswerLocked) {
+					http.Error(w, "Answer for question "+qKey+" is locked and cannot be changed.", http.StatusConflict)
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+	}
+	if lock {
+		_ = s.rooms.MarkParticipantSubmitted(r.Context(), room.Code, room.RoundNumber, p.ID)
+	}
+	s.hub.BroadcastSync(room.Code, "participants")
+	s.renderSheetPartial(w, r, room, p)
+}
+
+func (s *Server) handleRevealRound(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	var defPtr *models.TestDefinition
+	if room.Mode == "test" && room.ActiveTestID != "" {
+		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
+			defPtr = &rec.Definition
+		}
+	}
+	s.hub.CancelTimer(room.Code)
+	if err := s.rooms.RevealRound(r.Context(), room.Code, defPtr); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
+}
+
+func (s *Server) handleApplyAnswerKey(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	key := make(map[string]string)
+	if raw := strings.TrimSpace(r.FormValue("answer_key")); raw != "" {
+		for k, v := range models.ParseQuickAnswerKey(raw) {
+			key[k] = v
+		}
+	}
+	for k, vals := range r.PostForm {
+		if strings.HasPrefix(k, "key_") && len(vals) > 0 {
+			qKey := strings.TrimPrefix(k, "key_")
+			key[qKey] = strings.TrimSpace(vals[0])
+		}
+	}
+	if err := s.rooms.ApplySheetAnswerKey(r.Context(), room.Code, room.RoundNumber, key); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
+}
+
+func (s *Server) handleToggleCellGrade(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	pid := strings.TrimSpace(r.FormValue("participant_id"))
+	qKey := strings.TrimSpace(r.FormValue("q_key"))
+	correct := r.FormValue("correct") == "1"
+	if err := s.rooms.ToggleGrade(r.Context(), room.Code, room.RoundNumber, pid, qKey, correct); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet")
+	s.renderSheetPartial(w, r, room, host)
+}
+
+func (s *Server) handleNextRound(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	startNum := room.Sheet.StartNumber
+	if v, err := strconv.Atoi(r.FormValue("start_number")); err == nil && v >= 1 {
+		startNum = v
+	}
+	qCount := len(room.Sheet.Questions)
+	if v, err := strconv.Atoi(r.FormValue("question_count")); err == nil && v >= 1 {
+		qCount = v
+	}
+	style := strings.TrimSpace(r.FormValue("default_style"))
+	if style == "" {
+		style = room.Sheet.DefaultStyle
+	}
+	optCount, _ := strconv.Atoi(r.FormValue("option_count"))
+	if optCount < 2 {
+		optCount = room.Sheet.OptionCount
+	}
+	if optCount < 2 {
+		optCount = 4
+	}
+	lockOnSelect := room.Sheet.LockOnSelect
+	if r.FormValue("lock_on_select_present") == "1" {
+		lockOnSelect = r.FormValue("lock_on_select") == "1"
+	}
+	durMin, _ := strconv.Atoi(r.FormValue("timer_minutes"))
+	sheet := models.BuildDefaultSheet(startNum, qCount, style, optCount, durMin*60, true, lockOnSelect, nil)
+
+	if err := s.rooms.StartNextRound(r.Context(), room.Code, "screen", "", sheet, durMin*60); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	if updated.TimerEndsAt != nil {
+		s.hub.StartSectionTimer(updated.Code, updated.RoundNumber, 0, *updated.TimerEndsAt)
+	} else {
+		s.hub.CancelTimer(updated.Code)
+	}
+	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants", "history")
+	s.renderSheetPartial(w, r, updated, host)
+}
+
+func (s *Server) handleCloseRoom(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := s.rooms.CloseRoom(r.Context(), room.Code); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.CloseRoom(room.Code)
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", "/r/"+room.Code)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.Redirect(w, r, "/r/"+room.Code, http.StatusSeeOther)
+}
+
+func (s *Server) handlePartialWaiting(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	s.renderWaitingPartial(w, r.Context(), room)
+}
+
+func (s *Server) handlePartialParticipants(w http.ResponseWriter, r *http.Request) {
+	room, p, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	s.renderParticipantsPartial(w, r.Context(), room, p)
+}
+
+func (s *Server) handlePartialStage(w http.ResponseWriter, r *http.Request) {
+	room, p, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	s.renderStagePartial(w, r, room, p)
+}
+
+func (s *Server) handlePartialSheet(w http.ResponseWriter, r *http.Request) {
+	room, p, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	s.renderSheetPartial(w, r, room, p)
+}
+
+func (s *Server) handlePartialHistory(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	rounds, _ := s.rooms.ListCompletedRounds(r.Context(), room.Code, room.RoundNumber)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if len(rounds) == 0 {
+		_, _ = fmt.Fprint(w, `<p class="muted" style="margin:0;">No completed previous rounds yet.</p>`)
+		return
+	}
+	for _, rs := range rounds {
+		_, _ = fmt.Fprintf(w, `<div class="panel-subtle" style="margin-bottom:0.45rem; font-size:0.88rem;"><strong>Round %d</strong> · %d submitted answers · %d participant(s)</div>`, rs.RoundNumber, rs.SubmittedAnswers, rs.Participants)
+	}
+}
+
+func (s *Server) resolveRoomParticipant(r *http.Request, room store.RoomRecord) (store.ParticipantRecord, bool) {
+	hostSecret := strings.TrimSpace(r.URL.Query().Get("host_token"))
+	if hostSecret == "" {
+		hostSecret = ReadRoomHostCookie(r, room.Code)
+	}
+	if HasHostSecret(hostSecret, room.HostTokenHash) {
+		if hostP, err := s.rooms.GetHostParticipant(r.Context(), room.Code); err == nil {
+			return hostP, true
+		}
+	}
+	rawSess := ReadRoomSessionCookie(r, room.Code)
+	if rawSess != "" {
+		if p, err := s.rooms.GetParticipantBySession(r.Context(), room.Code, models.HashSecret(rawSess)); err == nil {
+			return p, true
+		}
+	}
+	return store.ParticipantRecord{}, false
+}
+
+func (s *Server) requireParticipant(w http.ResponseWriter, r *http.Request, requireAdmitted bool) (store.RoomRecord, store.ParticipantRecord, bool) {
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	room, err := s.rooms.GetRoom(r.Context(), code)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	if room.IsClosed {
+		http.Error(w, "room is closed", http.StatusGone)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	p, ok := s.resolveRoomParticipant(r, room)
+	if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	if requireAdmitted && p.Status != "admitted" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	return room, p, true
+}
+
+func (s *Server) requireHost(w http.ResponseWriter, r *http.Request) (store.RoomRecord, store.ParticipantRecord, bool) {
+	room, p, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	if p.Role != "host" {
+		http.Error(w, "host only", http.StatusForbidden)
+		return store.RoomRecord{}, store.ParticipantRecord{}, false
+	}
+	return room, p, true
+}
+
+type RevealRow struct {
+	QuestionKey    string
+	Label          string
+	OfficialAnswer string
+	Cells          []RevealCell
+}
+
+type RevealCell struct {
+	ParticipantID string
+	Value         string
+	HasGrade      bool
+	IsCorrect     bool
+}
+
+type RevealScore struct {
+	ParticipantID string
+	DisplayName   string
+	Correct       int
+	Graded        int
+}
+
+func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewer store.ParticipantRecord) (map[string]any, error) {
+	ctx := r.Context()
+	plist, err := s.rooms.ListParticipants(ctx, room.Code)
+	if err != nil {
+		return nil, err
+	}
+	statuses, _ := s.rooms.GetSubmissionStatuses(ctx, room.Code, room.RoundNumber)
+	var admitted, pending []store.ParticipantRecord
+	for _, p := range plist {
+		if p.Status == "admitted" {
+			admitted = append(admitted, p)
+		} else if p.Status == "pending" {
+			pending = append(pending, p)
+		}
+	}
+
+	subs, err := s.rooms.GetVisibleAnswers(ctx, room.Code, room.RoundNumber, viewer.ID, room.Phase)
+	if err != nil {
+		return nil, err
+	}
+	myAnswers := make(map[string]string)
+	myLocked := false
+	for _, sub := range subs {
+		if sub.ParticipantID == viewer.ID {
+			myAnswers[sub.QuestionKey] = sub.AnswerValue
+			if sub.IsMarkedSubmitted {
+				myLocked = true
+			}
+		}
+	}
+
+	var activeTest *store.TestRecord
+	var visibleSections []models.TestSection
+	if room.Mode == "test" && room.ActiveTestID != "" {
+		if rec, err := s.tests.GetByID(ctx, room.ActiveTestID); err == nil {
+			activeTest = &rec
+			if room.Phase == "revealed" || rec.Definition.Config.AllowSectionJump {
+				visibleSections = rec.Definition.Sections
+			} else if room.ActiveSectionIndex >= 0 && room.ActiveSectionIndex < len(rec.Definition.Sections) {
+				visibleSections = []models.TestSection{rec.Definition.Sections[room.ActiveSectionIndex]}
+			}
+		}
+	}
+
+	pubTests, _ := s.tests.ListPublic(ctx, "")
+	myTests, _ := s.tests.ListByIDs(ctx, GetMyTestIDs(r))
+	history, _ := s.rooms.ListCompletedRounds(ctx, room.Code, room.RoundNumber)
+
+	var revealRows []RevealRow
+	var revealScores []RevealScore
+	if room.Phase == "revealed" {
+		revealRows, revealScores = buildRevealMatrix(room, admitted, subs, activeTest)
+	}
+
+	var timerEpoch int64
+	if room.TimerEndsAt != nil {
+		timerEpoch = room.TimerEndsAt.UnixMilli()
+	}
+
+	lockOnSelect := room.Sheet.LockOnSelect
+	if room.Mode == "test" && activeTest != nil {
+		lockOnSelect = activeTest.Definition.Config.LockOnSelect
+	}
+
+	sheetOptCols := computeSheetOptCols(room, visibleSections)
+
+	return map[string]any{
+		"Title":           room.Title,
+		"ActiveNav":       "home",
+		"FullWidth":       true,
+		"Room":            room,
+		"Viewer":          viewer,
+		"IsHost":          viewer.Role == "host",
+		"IsPresenter":     viewer.ID == room.PresenterParticipantID,
+		"LockOnSelect":    lockOnSelect,
+		"SheetOptCols":    sheetOptCols,
+		"SheetIsRevealed": room.Phase == "revealed",
+		"Admitted":        admitted,
+		"Pending":         pending,
+		"Statuses":        statuses,
+		"MyAnswers":       myAnswers,
+		"MyLocked":        myLocked,
+		"ActiveTest":      activeTest,
+		"VisibleSections": visibleSections,
+		"PublicTests":     pubTests,
+		"MyTests":         myTests,
+		"History":         history,
+		"RevealRows":      revealRows,
+		"RevealScores":    revealScores,
+		"TimerEndsMS":     timerEpoch,
+		"ICEServersJSON":  s.iceJSON,
+	}, nil
+}
+
+func computeSheetOptCols(room store.RoomRecord, visibleSections []models.TestSection) int {
+	maxOpts := 0
+	hasInput := false
+	if room.Mode == "test" {
+		for _, sec := range visibleSections {
+			for _, q := range sec.Questions {
+				if q.Type == models.QuestionTypeMCQ {
+					if len(q.Options) > maxOpts {
+						maxOpts = len(q.Options)
+					}
+				} else {
+					hasInput = true
+				}
+			}
+		}
+	} else {
+		for _, sq := range room.Sheet.Questions {
+			if sq.Type == "mcq" {
+				if len(sq.Options) > maxOpts {
+					maxOpts = len(sq.Options)
+				}
+			} else {
+				hasInput = true
+			}
+		}
+	}
+	if maxOpts == 0 {
+		if hasInput {
+			return 5
+		}
+		return 4
+	}
+	if hasInput && maxOpts < 5 {
+		maxOpts = 5
+	}
+	if maxOpts < 2 {
+		maxOpts = 2
+	}
+	if maxOpts > 8 {
+		maxOpts = 8
+	}
+	return maxOpts
+}
+
+func buildRevealMatrix(room store.RoomRecord, admitted []store.ParticipantRecord, subs []store.SubmissionRecord, activeTest *store.TestRecord) ([]RevealRow, []RevealScore) {
+	subMap := make(map[string]store.SubmissionRecord)
+	for _, s := range subs {
+		subMap[s.ParticipantID+"|"+s.QuestionKey] = s
+	}
+
+	type qMeta struct {
+		key, label, official string
+	}
+	var items []qMeta
+	if room.Mode == "test" && activeTest != nil {
+		for _, sec := range activeTest.Definition.Sections {
+			for _, q := range sec.Questions {
+				items = append(items, qMeta{
+					key:      q.ID,
+					label:    q.ID,
+					official: q.CorrectAnswer.Display(),
+				})
+			}
+		}
+	} else {
+		for _, sq := range room.Sheet.Questions {
+			items = append(items, qMeta{
+				key:      sq.Key,
+				label:    sq.Label,
+				official: room.Sheet.AnswerKey[sq.Key],
+			})
+		}
+	}
+
+	scoreMap := make(map[string]*RevealScore)
+	var scores []RevealScore
+	for _, p := range admitted {
+		sc := &RevealScore{ParticipantID: p.ID, DisplayName: p.DisplayName}
+		scoreMap[p.ID] = sc
+	}
+
+	rows := make([]RevealRow, 0, len(items))
+	for _, it := range items {
+		row := RevealRow{
+			QuestionKey:    it.key,
+			Label:          it.label,
+			OfficialAnswer: it.official,
+		}
+		for _, p := range admitted {
+			sub, ok := subMap[p.ID+"|"+it.key]
+			cell := RevealCell{ParticipantID: p.ID}
+			if ok {
+				cell.Value = sub.AnswerValue
+				if sub.IsCorrect != nil {
+					cell.HasGrade = true
+					cell.IsCorrect = *sub.IsCorrect
+					scoreMap[p.ID].Graded++
+					if *sub.IsCorrect {
+						scoreMap[p.ID].Correct++
+					}
+				}
+			}
+			row.Cells = append(row.Cells, cell)
+		}
+		rows = append(rows, row)
+	}
+	for _, p := range admitted {
+		scores = append(scores, *scoreMap[p.ID])
+	}
+	return rows, scores
+}
+
+func (s *Server) renderWaitingAndParticipants(w http.ResponseWriter, r *http.Request, roomCode string) {
+	room, err := s.rooms.GetRoom(r.Context(), roomCode)
+	if err != nil {
+		return
+	}
+	s.renderWaitingPartial(w, r.Context(), room)
+}
+
+func (s *Server) renderWaitingPartial(w http.ResponseWriter, ctx context.Context, room store.RoomRecord) {
+	plist, _ := s.rooms.ListParticipants(ctx, room.Code)
+	var pending []store.ParticipantRecord
+	for _, p := range plist {
+		if p.Status == "pending" {
+			pending = append(pending, p)
+		}
+	}
+	s.renderPartial(w, http.StatusOK, "waiting_list.html", map[string]any{
+		"Room":    room,
+		"Pending": pending,
+	})
+}
+
+func (s *Server) renderParticipantsPartial(w http.ResponseWriter, ctx context.Context, room store.RoomRecord, viewer store.ParticipantRecord) {
+	plist, _ := s.rooms.ListParticipants(ctx, room.Code)
+	statuses, _ := s.rooms.GetSubmissionStatuses(ctx, room.Code, room.RoundNumber)
+	var admitted []store.ParticipantRecord
+	for _, p := range plist {
+		if p.Status == "admitted" {
+			admitted = append(admitted, p)
+		}
+	}
+	s.renderPartial(w, http.StatusOK, "participants_bar.html", map[string]any{
+		"Room":     room,
+		"Admitted": admitted,
+		"Statuses": statuses,
+		"IsHost":   viewer.Role == "host",
+	})
+}
+
+func (s *Server) renderStagePartial(w http.ResponseWriter, r *http.Request, room store.RoomRecord, viewer store.ParticipantRecord) {
+	data, err := s.buildRoomViewData(r, room, viewer)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data["IsPartial"] = true
+	s.renderPartial(w, http.StatusOK, "room_stage.html", data)
+}
+
+func (s *Server) renderSheetPartial(w http.ResponseWriter, r *http.Request, room store.RoomRecord, viewer store.ParticipantRecord) {
+	data, err := s.buildRoomViewData(r, room, viewer)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	data["IsPartial"] = true
+	if room.Phase == "revealed" {
+		s.renderPartial(w, http.StatusOK, "reveal_matrix.html", data)
+		return
+	}
+	s.renderPartial(w, http.StatusOK, "answer_sheet.html", data)
+}

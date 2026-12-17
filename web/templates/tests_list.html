@@ -1,0 +1,68 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 style="margin:0;">Test Library</h1>
+    <p class="muted" style="margin:0.3rem 0 0;">Browse public practice templates or manage tests you created on this browser.</p>
+  </div>
+  <div class="btn-row">
+    <a href="/tests/import" class="btn btn-primary">AI Prompt &amp; Import</a>
+    <a href="/tests/new" class="btn btn-secondary">Create Blank Test</a>
+  </div>
+</div>
+
+<form method="get" action="/tests" class="panel" style="margin-bottom:1.5rem; display:flex; gap:0.75rem; flex-wrap:wrap;">
+  <input type="search" name="q" value="{{.Query}}" placeholder="Search public tests by title or subject..." style="flex:1; min-width:220px;">
+  <button type="submit" class="btn btn-secondary">Search</button>
+</form>
+
+{{if .MyTests}}
+<section style="margin-bottom:1.75rem;">
+  <h2>My Created Tests</h2>
+  <div class="grid-2">
+    {{range .MyTests}}
+    <div class="panel">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
+        <h3 style="margin:0;">{{.Title}}</h3>
+        {{if .IsPublic}}<span class="badge badge-success">Public</span>{{else}}<span class="badge">Unlisted</span>{{end}}
+      </div>
+      <p class="muted" style="margin:0.35rem 0 0.65rem; font-size:0.9rem;">{{if .Subject}}{{.Subject}} · {{end}}{{.SectionCount}} section(s) · {{.QuestionCount}} questions · {{formatDur .DurationSec}}</p>
+      {{if .Description}}<p style="font-size:0.92rem;">{{.Description}}</p>{{end}}
+      <div class="btn-row">
+        <a href="/t/{{.ID}}" class="btn btn-primary btn-sm">Take Solo</a>
+        <a href="/tests/{{.ID}}/edit" class="btn btn-secondary btn-sm">Edit</a>
+        <a href="/api/tests/{{.ID}}/export" class="btn btn-ghost btn-sm">Export JSON</a>
+      </div>
+    </div>
+    {{end}}
+  </div>
+</section>
+{{end}}
+
+<section>
+  <h2>Public Templates &amp; Shared Tests</h2>
+  {{if .PublicTests}}
+  <div class="grid-2">
+    {{range .PublicTests}}
+    <div class="panel">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:0.5rem;">
+        <h3 style="margin:0;">{{.Title}}</h3>
+        <span class="badge badge-accent">{{if .Subject}}{{.Subject}}{{else}}General{{end}}</span>
+      </div>
+      <p class="muted tabular" style="margin:0.35rem 0 0.65rem; font-size:0.9rem;">{{.SectionCount}} section(s) · {{.QuestionCount}} questions · {{formatDur .DurationSec}}</p>
+      {{if .Description}}<p style="font-size:0.92rem;">{{.Description}}</p>{{end}}
+      <div class="btn-row">
+        <a href="/t/{{.ID}}" class="btn btn-primary btn-sm">Take Solo</a>
+        <a href="/api/tests/{{.ID}}/export" class="btn btn-ghost btn-sm">Export JSON</a>
+        <span class="muted mono" style="font-size:0.8rem;">ID: {{.ID}}</span>
+      </div>
+    </div>
+    {{end}}
+  </div>
+  {{else}}
+  <div class="panel-subtle">
+    <p style="margin-bottom:0.5rem;">No public tests match your filter yet.</p>
+    <a href="/tests/import" class="btn btn-primary btn-sm">Import a Test with AI</a>
+  </div>
+  {{end}}
+</section>
+{{end}}

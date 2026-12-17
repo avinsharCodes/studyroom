@@ -1,0 +1,19 @@
+{{define "content"}}
+<div class="panel" style="max-width:520px; margin:2rem auto; text-align:center;">
+  <h1>{{.Room.Title}}</h1>
+  <p class="muted">Room Code: <code class="mono">{{.Room.Code}}</code></p>
+
+  <div id="waiting-status-box"
+       hx-get="/r/{{.Room.Code}}/waiting-status"
+       hx-trigger="load, every 2s"
+       hx-swap="innerHTML">
+    {{if or (eq .Participant.Status "denied") (eq .Participant.Status "kicked")}}
+      <div class="alert alert-error">Your access to this room was {{.Participant.Status}} by the host.</div>
+    {{else}}
+      <div class="alert alert-info">Waiting for the host to admit <strong>{{.Participant.DisplayName}}</strong>...</div>
+    {{end}}
+  </div>
+
+  <a href="/" class="btn btn-ghost btn-sm">Back to Home</a>
+</div>
+{{end}}

@@ -1,0 +1,7 @@
+# Local runtime data and build artifacts
+data/
+bin/
+.superpowers/
+*.db
+*.db-wal
+*.db-shm

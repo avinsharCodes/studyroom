@@ -1,0 +1,141 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 style="margin:0;">Group Study &amp; Exam Simulator</h1>
+    <p class="muted" style="margin:0.3rem 0 0;">Share a textbook or PDF screen while friends submit blind answers, or run timed AI-generated practice exams together.</p>
+  </div>
+</div>
+
+<div class="grid-home">
+  <section class="panel">
+    <h2 class="panel-title">Start a Private Study Room</h2>
+    <p class="panel-lead">Configure room privacy, sheet options, or preload a timed test.</p>
+
+    <form method="post" action="/rooms">
+      <div class="field">
+        <label for="title">Room Name</label>
+        <input id="title" name="title" type="text" required placeholder="e.g., Daily Practice Session">
+      </div>
+
+      <div class="form-grid-2">
+        <div class="field">
+          <label for="host_name">Your Display Name</label>
+          <input id="host_name" name="host_name" type="text" required value="Host">
+        </div>
+        <div class="field">
+          <label for="pin">Room PIN (4–6 digits)</label>
+          <input id="pin" name="pin" type="text" required value="1234" maxlength="12">
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="mode">Initial Mode</label>
+            <select id="mode" name="mode">
+              <option value="screen" selected>Screen Share + Blind Answer Sheet</option>
+              <option value="test">Structured Test Simulator</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="default_style">Answer Style (Screen Mode)</label>
+            <select id="default_style" name="default_style">
+              <option value="mcq_numbers" selected>MCQ: Numbers (1, 2, 3...)</option>
+              <option value="mcq_letters">MCQ: Letters (A, B, C...)</option>
+              <option value="true_false">True / False</option>
+              <option value="numeric">Numeric</option>
+              <option value="text">Short Text</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="option_count">MCQ Options Count (2–26)</label>
+            <input id="option_count" name="option_count" type="number" min="2" max="26" value="4">
+          </div>
+          <div class="field">
+            <label for="start_number">Start Q#</label>
+            <input id="start_number" name="start_number" type="number" min="1" value="1">
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="question_count">Total Questions</label>
+            <input id="question_count" name="question_count" type="number" min="1" max="200" value="10">
+          </div>
+          <div class="field">
+            <label for="timer_minutes">Timer (min, 0=none)</label>
+            <input id="timer_minutes" name="timer_minutes" type="number" min="0" max="240" value="0">
+          </div>
+        </div>
+
+        {{if or .PublicTests .MyTests}}
+        <div class="field">
+          <label for="test_id">Preload Test (for Structured Test Mode)</label>
+          <select id="test_id" name="test_id">
+            <option value="">-- Choose inside room later --</option>
+            {{range .MyTests}}<option value="{{.ID}}">[My Test] {{.Title}}</option>{{end}}
+            {{range .PublicTests}}<option value="{{.ID}}">{{.Title}}</option>{{end}}
+          </select>
+        </div>
+        {{end}}
+
+        <div class="field">
+          <label for="answer_key">Optional Hidden Answer Key (leave blank to enter answers at the end)</label>
+          <input id="answer_key" name="answer_key" type="text" placeholder="Optional: 1:2, 2:4, 3:1 or leave empty">
+        </div>
+      </div>
+
+      <div class="form-section stack-md">
+        <label class="check-row">
+          <input type="checkbox" name="lock_on_select" value="1">
+          <span><strong>Strict Exam Mode:</strong> once an answer is selected for a question, it cannot be changed</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" name="auto_admit" value="1">
+          <span>Auto-admit anyone with valid PIN (unchecked = host approves each person in Waiting Room)</span>
+        </label>
+        <div>
+          <button type="submit" class="btn btn-primary">Create Study Room</button>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <div class="stack-lg">
+    <section class="panel">
+      <h2 class="panel-title">Join an Existing Room</h2>
+      <p class="panel-lead">Enter the room code shared by your study host.</p>
+      <form method="get" action="/rooms/join" style="display:flex; gap:0.75rem; flex-wrap:wrap;">
+        <input name="code" type="text" required placeholder="8-char room code (e.g. K7M9P2QX)" style="flex:1; min-width:180px; text-transform:uppercase;">
+        <button type="submit" class="btn btn-secondary">Open Room Gate</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">AI Tests &amp; Exam Simulator</h2>
+      <p class="panel-lead">Generate a practice exam with any AI, validate JSON, attach listening audio, and share a link for solo or group runs.</p>
+      <div class="btn-row" style="margin-bottom:1.25rem;">
+        <a href="/tests/import" class="btn btn-primary btn-sm">AI Prompt &amp; Import</a>
+        <a href="/tests/new" class="btn btn-secondary btn-sm">Create Blank Test</a>
+        <a href="/tests" class="btn btn-ghost btn-sm">Browse Library</a>
+      </div>
+      {{if .PublicTests}}
+      <div class="stack-md">
+        {{range .PublicTests}}
+        <div class="panel-subtle" style="display:flex; justify-content:space-between; align-items:center; gap:0.75rem;">
+          <div>
+            <strong style="font-size:0.93rem;">{{.Title}}</strong>
+            <div class="muted tabular" style="font-size:0.82rem; margin-top:0.15rem;">{{.QuestionCount}} Qs · {{formatDur .DurationSec}}</div>
+          </div>
+          <a href="/t/{{.ID}}" class="btn btn-secondary btn-sm">Take Solo</a>
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+    </section>
+  </div>
+</div>
+{{end}}

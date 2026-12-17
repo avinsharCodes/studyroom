@@ -1,0 +1,22 @@
+{{define "waiting_list.html"}}
+{{if .Pending}}
+<div class="panel" style="margin-bottom:0.85rem;">
+  <h3 style="margin:0 0 0.55rem;">Waiting Room ({{len .Pending}})</h3>
+  {{range .Pending}}
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; padding:0.4rem 0; border-top:1px solid var(--border);">
+    <span><strong>{{.DisplayName}}</strong></span>
+    <div class="btn-row">
+      <button type="button" class="btn btn-primary btn-sm"
+        hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/admit"
+        hx-target="#waiting-list-box"
+        hx-swap="innerHTML">Admit</button>
+      <button type="button" class="btn btn-danger btn-sm"
+        hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/deny"
+        hx-target="#waiting-list-box"
+        hx-swap="innerHTML">Deny</button>
+    </div>
+  </div>
+  {{end}}
+</div>
+{{end}}
+{{end}}

@@ -1,0 +1,95 @@
+{{define "reveal_matrix.html"}}
+<div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="true" hidden></div>
+{{if .IsPartial}}
+<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+{{end}}
+<div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+  <h2 style="margin:0;">Revealed Answers</h2>
+  <span class="badge badge-success">Round {{.Room.RoundNumber}}</span>
+</div>
+
+<div style="display:flex; flex-wrap:wrap; gap:0.45rem; margin-bottom:0.85rem;">
+  {{range .RevealScores}}
+  <span class="badge tabular">
+    <strong>{{.DisplayName}}:</strong>
+    {{if gt .Graded 0}}{{.Correct}}/{{.Graded}}{{else}}Pending key{{end}}
+  </span>
+  {{end}}
+</div>
+
+<div class="table-scroll" style="margin-bottom:1rem;">
+  <table class="matrix">
+    <thead>
+      <tr>
+        <th>Q</th>
+        <th>Official</th>
+        {{range .Admitted}}<th>{{.DisplayName}}</th>{{end}}
+      </tr>
+    </thead>
+    <tbody>
+      {{range $row := .RevealRows}}
+      <tr>
+        <td class="tabular"><strong>{{$row.Label}}</strong></td>
+        <td>
+          {{if and $.IsHost (ne $.Room.Mode "test")}}
+            <input type="text" form="end-answer-key-form" name="key_{{$row.QuestionKey}}" value="{{$row.OfficialAnswer}}" placeholder="—" style="min-width:68px; padding:0.25rem 0.45rem; font-size:0.84rem;">
+          {{else}}
+            {{if $row.OfficialAnswer}}<strong>{{$row.OfficialAnswer}}</strong>{{else}}<span class="muted">—</span>{{end}}
+          {{end}}
+        </td>
+        {{range $cell := $row.Cells}}
+        <td class="{{if $cell.HasGrade}}{{if $cell.IsCorrect}}cell-correct{{else}}cell-wrong{{end}}{{end}}">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem;">
+            <span>{{if $cell.Value}}{{$cell.Value}}{{else}}<span class="muted">—</span>{{end}}</span>
+            {{if $.IsHost}}
+            <span class="btn-row" style="gap:0.2rem;">
+              <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
+                hx-post="/r/{{$.Room.Code}}/grade"
+                hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"1"}'
+                hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Right">✓</button>
+              <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
+                hx-post="/r/{{$.Room.Code}}/grade"
+                hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"0"}'
+                hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Wrong">✕</button>
+            </span>
+            {{end}}
+          </div>
+        </td>
+        {{end}}
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+
+{{if and .IsHost (ne .Room.Mode "test")}}
+<form id="end-answer-key-form" hx-post="/r/{{.Room.Code}}/answer-key" hx-target="#answer-sheet-pane" hx-swap="innerHTML" class="panel-subtle" style="margin-bottom:0.85rem;">
+  <h3 style="margin-top:0; font-size:0.95rem;">Enter Official Answers (Optional)</h3>
+  <p class="muted" style="font-size:0.82rem; margin-bottom:0.5rem;">Fill inline above OR paste a quick key (e.g. <code>1:2, 2:4, 3:1</code> or <code>2, 4, 1</code>) from the back of the PDF to auto-grade everyone.</p>
+  <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+    <input type="text" name="answer_key" placeholder="Optional quick paste: 1:2, 2:4..." style="flex:1; min-width:160px;">
+    <button type="submit" class="btn btn-primary btn-sm">Apply &amp; Grade</button>
+  </div>
+</form>
+{{end}}
+
+{{if .IsHost}}
+<form hx-post="/r/{{.Room.Code}}/next-round" hx-target="#answer-sheet-pane" hx-swap="innerHTML" class="panel-subtle">
+  <h3 style="margin-top:0; font-size:0.95rem;">Start Next Round</h3>
+  <input type="hidden" name="lock_on_select_present" value="1">
+  <div class="grid-3" style="gap:0.45rem; margin-bottom:0.55rem;">
+    <div class="field" style="margin:0;"><label>Start Q#</label><input type="number" name="start_number" min="1" value="{{.Room.Sheet.StartNumber}}"></div>
+    <div class="field" style="margin:0;"><label>Count</label><input type="number" name="question_count" min="1" max="200" value="{{len .Room.Sheet.Questions}}"></div>
+    <div class="field" style="margin:0;"><label>Options</label><input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}"></div>
+  </div>
+  <div class="grid-2" style="gap:0.45rem; margin-bottom:0.55rem;">
+    <div class="field" style="margin:0;"><label>Timer (m)</label><input type="number" name="timer_minutes" min="0" value="0"></div>
+    <label class="check-row" style="font-size:0.84rem; align-self:end; padding-bottom:0.4rem;">
+      <input type="checkbox" name="lock_on_select" value="1" {{if .Room.Sheet.LockOnSelect}}checked{{end}}>
+      Lock on select
+    </label>
+  </div>
+  <button type="submit" class="btn btn-secondary" style="width:100%;">Start Round {{add1 .Room.RoundNumber}}</button>
+</form>
+{{end}}
+{{end}}

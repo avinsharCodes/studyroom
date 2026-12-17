@@ -1,0 +1,89 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1 style="margin:0;">AI Prompt Builder &amp; Test Importer</h1>
+    <p class="muted" style="margin:0.3rem 0 0;">Generate a ready-to-use prompt for ChatGPT, Claude, or Gemini, then paste the JSON result below to validate, preview, and get a shareable test link.</p>
+  </div>
+</div>
+
+{{if .Error}}
+<div class="alert alert-error">{{.Error}}</div>
+{{end}}
+
+<div class="grid-2">
+  <section class="panel">
+    <h2>1. Build AI Prompt</h2>
+    <form hx-post="/tests/prompt" hx-target="#prompt-output" hx-swap="innerHTML">
+      <div class="field">
+        <label for="topic">Topic / Exam Style</label>
+        <input id="topic" name="topic" type="text" placeholder="e.g., JLPT N1 Reading, AWS SAA, Calculus Ch. 4" value="General Study Quiz">
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="question_count">Question Count</label>
+          <input id="question_count" name="question_count" type="number" min="1" max="100" value="10">
+        </div>
+        <div class="field">
+          <label for="difficulty">Difficulty</label>
+          <select id="difficulty" name="difficulty">
+            <option value="Beginner">Beginner</option>
+            <option value="Intermediate" selected>Intermediate</option>
+            <option value="Hard / Exam Level">Hard / Exam Level</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Question Types</label>
+        <div class="btn-row">
+          <label class="check-row"><input type="checkbox" name="types" value="mcq" checked> MCQ</label>
+          <label class="check-row"><input type="checkbox" name="types" value="numeric"> Numeric</label>
+          <label class="check-row"><input type="checkbox" name="types" value="text" checked> Short Text</label>
+        </div>
+      </div>
+      <div class="field">
+        <label class="check-row"><input type="checkbox" name="include_sections" value="1"> Split into multiple timed sections</label>
+      </div>
+      <div class="field">
+        <label for="source_notes">Optional Source Notes / Textbook Text</label>
+        <textarea id="source_notes" name="source_notes" rows="4" placeholder="Paste vocabulary list, grammar points, or reading notes here..."></textarea>
+      </div>
+      <div class="btn-row">
+        <button type="submit" class="btn btn-secondary">Generate Prompt</button>
+        <button type="button" class="btn btn-primary" onclick="studyCopyText(document.getElementById('generated-prompt').value, 'AI prompt copied')">Copy Prompt</button>
+      </div>
+    </form>
+
+    <div id="prompt-output" style="margin-top:0.9rem;">
+      <textarea id="generated-prompt" class="mono" rows="14" readonly>{{.Prompt}}</textarea>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>2. Paste AI JSON &amp; Import</h2>
+    <form method="post" action="/tests/import">
+      <div class="field">
+        <label for="json_payload">Test JSON (markdown ```json fences are automatically stripped)</label>
+        <textarea id="json_payload" name="json_payload" class="mono" rows="16" required placeholder='{"schema_version":"1.0","title":"...","sections":[...]}'>{{.Payload}}</textarea>
+      </div>
+      <div class="field">
+        <label class="check-row">
+          <input type="checkbox" name="is_public" value="1">
+          List this test in the public Test Library (unchecked = Unlisted, shareable by link only)
+        </label>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary"
+          hx-post="/tests/import/validate"
+          hx-include="#json_payload"
+          hx-target="#import-preview"
+          hx-swap="innerHTML">Validate &amp; Preview</button>
+        <button type="submit" class="btn btn-primary">Save &amp; Get Share Link</button>
+      </div>
+    </form>
+
+    <div id="import-preview" style="margin-top:1rem;"></div>
+  </section>
+</div>
+
+<script src="/static/js/exam.js" defer></script>
+{{end}}

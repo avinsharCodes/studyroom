@@ -1,0 +1,541 @@
+package server_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"studyroom/internal/models"
+)
+
+func createRoomViaHTTP(t *testing.T, srv http.Handler, title, mode, pin string, autoAdmit bool) (roomCode string, hostCookies []*http.Cookie) {
+	t.Helper()
+	form := url.Values{
+		"title":          {title},
+		"mode":           {mode},
+		"pin":            {pin},
+		"host_name":      {"HostAvi"},
+		"question_count": {"3"},
+		"default_style":  {"mcq_numbers_4"},
+	}
+	if autoAdmit {
+		form.Set("auto_admit", "1")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/rooms", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /rooms failed: %d (%s)", rec.Code, rec.Body.String())
+	}
+	loc := strings.Split(rec.Header().Get("Location"), "?")[0]
+	parts := strings.Split(strings.Trim(loc, "/"), "/")
+	if len(parts) < 2 {
+		t.Fatalf("unexpected room redirect: %q", loc)
+	}
+	return parts[1], rec.Result().Cookies()
+}
+
+func addCookies(req *http.Request, cookies []*http.Cookie) {
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+}
+
+func TestRoomAccess_PendingAndKickedUsersBlockedFromWSAndPartials(t *testing.T) {
+	srv, _, rs := newTestAppServer(t)
+	h := srv.Handler()
+
+	code, hostCookies := createRoomViaHTTP(t, h, "N1 Prep", "screen", "4321", false)
+
+	// 1. Wrong PIN fails 10 times -> 11th returns 429
+	for i := 0; i < 10; i++ {
+		badForm := url.Values{"display_name": {"GuestPriya"}, "pin": {"0000"}}
+		req := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(badForm.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = "192.0.2.55:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, rec.Code)
+		}
+	}
+	blockedReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"GuestPriya"}, "pin": {"4321"}}.Encode()))
+	blockedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	blockedReq.RemoteAddr = "192.0.2.55:12345"
+	blockedRec := httptest.NewRecorder()
+	h.ServeHTTP(blockedRec, blockedReq)
+	if blockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 10 wrong PINs, got %d", blockedRec.Code)
+	}
+
+	// 2. Valid PIN from clean IP -> pending guest cookie
+	joinForm := url.Values{"display_name": {"GuestPriya"}, "pin": {"4321"}}
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(joinForm.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinReq.RemoteAddr = "198.51.100.10:5555"
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	if joinRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on valid PIN, got %d (%s)", joinRec.Code, joinRec.Body.String())
+	}
+	guestCookies := joinRec.Result().Cookies()
+
+	// 3. Pending guest blocked from partials, answer submission, and WebSocket
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/r/" + code + "/partials/sheet"},
+		{http.MethodPost, "/r/" + code + "/answers"},
+		{http.MethodGet, "/ws/rooms/" + code},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		addCookies(req, guestCookies)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("pending guest %s %s expected 403, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 4. Host admits guest -> guest now gets 200 on /partials/sheet
+	plist, err := rs.ListParticipants(context.Background(), code)
+	if err != nil {
+		t.Fatalf("ListParticipants: %v", err)
+	}
+	var guestID string
+	for _, p := range plist {
+		if p.DisplayName == "GuestPriya" {
+			guestID = p.ID
+		}
+	}
+	if guestID == "" {
+		t.Fatal("guest participant not found")
+	}
+
+	admitReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/participants/"+guestID+"/admit", nil)
+	addCookies(admitReq, hostCookies)
+	admitRec := httptest.NewRecorder()
+	h.ServeHTTP(admitRec, admitReq)
+	if admitRec.Code != http.StatusOK {
+		t.Fatalf("admit expected 200, got %d (%s)", admitRec.Code, admitRec.Body.String())
+	}
+
+	sheetReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(sheetReq, guestCookies)
+	sheetRec := httptest.NewRecorder()
+	h.ServeHTTP(sheetRec, sheetReq)
+	if sheetRec.Code != http.StatusOK {
+		t.Fatalf("admitted guest expected 200 on sheet, got %d", sheetRec.Code)
+	}
+
+	// 5. Host kicks guest -> guest blocked again with 403
+	kickReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/participants/"+guestID+"/kick", nil)
+	addCookies(kickReq, hostCookies)
+	kickRec := httptest.NewRecorder()
+	h.ServeHTTP(kickRec, kickReq)
+	if kickRec.Code != http.StatusOK {
+		t.Fatalf("kick expected 200, got %d", kickRec.Code)
+	}
+
+	sheetReq2 := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(sheetReq2, guestCookies)
+	sheetRec2 := httptest.NewRecorder()
+	h.ServeHTTP(sheetRec2, sheetReq2)
+	if sheetRec2.Code != http.StatusForbidden {
+		t.Fatalf("kicked guest expected 403, got %d", sheetRec2.Code)
+	}
+}
+
+func TestRoomScreenMode_BlindAnswersHiddenUntilHostReveals(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	code, hostCookies := createRoomViaHTTP(t, h, "Book Study", "screen", "1111", true)
+
+	// Guest joins with auto_admit=1
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"GuestKen"}, "pin": {"1111"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	// Host submits unique text marker on Q1? Use MCQ "2" vs "4", or configure Q1 as text to assert exact string leak absence!
+	cfgForm := url.Values{
+		"start_number":   {"1"},
+		"question_count": {"2"},
+		"default_style":  {"text"},
+	}
+	cfgReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/config-sheet", strings.NewReader(cfgForm.Encode()))
+	cfgReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(cfgReq, hostCookies)
+	cfgRec := httptest.NewRecorder()
+	h.ServeHTTP(cfgRec, cfgReq)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("config-sheet failed: %d", cfgRec.Code)
+	}
+
+	hostAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"SECRET_HOST_ANS"}, "lock": {"1"}}.Encode()))
+	hostAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(hostAns, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), hostAns)
+
+	guestAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"GUEST_ANS"}, "lock": {"1"}}.Encode()))
+	guestAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(guestAns, guestCookies)
+	h.ServeHTTP(httptest.NewRecorder(), guestAns)
+
+	// Before reveal: guest partial must contain GUEST_ANS and MUST NOT contain SECRET_HOST_ANS
+	preReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(preReq, guestCookies)
+	preRec := httptest.NewRecorder()
+	h.ServeHTTP(preRec, preReq)
+	if strings.Contains(preRec.Body.String(), "SECRET_HOST_ANS") {
+		t.Fatal("privacy breach: guest saw host answer before reveal")
+	}
+	if !strings.Contains(preRec.Body.String(), "GUEST_ANS") {
+		t.Fatal("expected guest to see own answer before reveal")
+	}
+
+	// Host reveals without key -> both answers visible in matrix!
+	revReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/reveal", nil)
+	addCookies(revReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), revReq)
+
+	postReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(postReq, guestCookies)
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if !strings.Contains(postRec.Body.String(), "SECRET_HOST_ANS") || !strings.Contains(postRec.Body.String(), "GUEST_ANS") {
+		t.Fatalf("expected both answers visible after reveal, got:\n%s", postRec.Body.String())
+	}
+
+	// Host optionally enters answer key at the end -> auto-grades Host as correct!
+	keyForm := url.Values{"answer_key": {"1: SECRET_HOST_ANS"}}
+	keyReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answer-key", strings.NewReader(keyForm.Encode()))
+	keyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(keyReq, hostCookies)
+	keyRec := httptest.NewRecorder()
+	h.ServeHTTP(keyRec, keyReq)
+	if keyRec.Code != http.StatusOK || !strings.Contains(keyRec.Body.String(), "cell-correct") {
+		t.Fatalf("expected auto-graded cell-correct after end answer key entry, got %d", keyRec.Code)
+	}
+}
+
+func TestRoomTestMode_SectionGatingHidesFutureSectionsUntilAdvance(t *testing.T) {
+	srv, ts, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	def := models.TestDefinition{
+		SchemaVersion: "1.0",
+		Title:         "Gated Exam",
+		Config:        models.TestConfig{AllowSectionJump: false},
+		Sections: []models.TestSection{
+			{ID: "s1", Title: "Section One", DurationSeconds: 120, Questions: []models.TestQuestion{{ID: "q1", Type: models.QuestionTypeMCQ, Prompt: "SEC1_UNIQUE_PROMPT", Options: []string{"A", "B"}, CorrectAnswer: models.StringOrList{"1"}}}},
+			{ID: "s2", Title: "Section Two", DurationSeconds: 120, Questions: []models.TestQuestion{{ID: "q2", Type: models.QuestionTypeMCQ, Prompt: "SEC2_SECRET_PROMPT", Options: []string{"C", "D"}, CorrectAnswer: models.StringOrList{"2"}}}},
+		},
+	}
+	trec, err := ts.Create(context.Background(), "gated-1", def, models.HashSecret("e"), true)
+	if err != nil {
+		t.Fatalf("ts.Create: %v", err)
+	}
+
+	code, hostCookies := createRoomViaHTTP(t, h, "Exam Group", "test", "2222", true)
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"Member"}, "pin": {"2222"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	startReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/start-test", strings.NewReader(url.Values{"test_id": {trec.ID}}.Encode()))
+	startReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(startReq, hostCookies)
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start-test failed: %d (%s)", startRec.Code, startRec.Body.String())
+	}
+
+	stageReq1 := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/stage", nil)
+	addCookies(stageReq1, guestCookies)
+	stageRec1 := httptest.NewRecorder()
+	h.ServeHTTP(stageRec1, stageReq1)
+	if !strings.Contains(stageRec1.Body.String(), "SEC1_UNIQUE_PROMPT") {
+		t.Fatal("expected section 1 prompt in stage")
+	}
+	if strings.Contains(stageRec1.Body.String(), "SEC2_SECRET_PROMPT") {
+		t.Fatal("section 2 prompt leaked before section advance")
+	}
+
+	// Host advances to section 2
+	advReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/advance-section", nil)
+	addCookies(advReq, hostCookies)
+	advRec := httptest.NewRecorder()
+	h.ServeHTTP(advRec, advReq)
+	if advRec.Code != http.StatusOK {
+		t.Fatalf("advance-section failed: %d", advRec.Code)
+	}
+
+	stageReq2 := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/stage", nil)
+	addCookies(stageReq2, guestCookies)
+	stageRec2 := httptest.NewRecorder()
+	h.ServeHTTP(stageRec2, stageReq2)
+	if !strings.Contains(stageRec2.Body.String(), "SEC2_SECRET_PROMPT") {
+		t.Fatal("expected section 2 prompt after advance")
+	}
+}
+
+func TestHostReclaim_GrantsWSAndOverridesGuestCookie(t *testing.T) {
+	tsrv, _ := newE2EServer(t)
+	host := newClient(t)
+	otherBrowser := newClient(t)
+
+	// Host creates room -> captures sr_host_{code} token
+	roomResp, _ := mustPostForm(t, host, tsrv.URL+"/rooms", url.Values{
+		"title":      {"Reclaim Room"},
+		"host_name":  {"Avi"},
+		"pin":        {"5555"},
+		"auto_admit": {"1"},
+	})
+	code := strings.Split(strings.Trim(roomResp.Request.URL.Path, "/"), "/")[1]
+	u, _ := url.Parse(tsrv.URL)
+	var hostToken string
+	for _, ck := range host.Jar.Cookies(u) {
+		if ck.Name == "sr_host_"+code {
+			hostToken = ck.Value
+		}
+	}
+	if hostToken == "" {
+		t.Fatal("expected sr_host cookie on room creation")
+	}
+
+	// otherBrowser joins first as a guest
+	mustPostForm(t, otherBrowser, tsrv.URL+"/r/"+code+"/join", url.Values{"display_name": {"TempGuest"}, "pin": {"5555"}})
+
+	// otherBrowser opens Host Reclaim URL -> should gain Host role AND connect to WebSocket!
+	_, reclaimedBody := mustGet(t, otherBrowser, tsrv.URL+"/r/"+code+"?host_token="+hostToken)
+	if !strings.Contains(reclaimedBody, "(host)") {
+		t.Fatalf("expected reclaimed browser to render host role despite prior guest cookie")
+	}
+
+	var cookieHeader string
+	for _, ck := range otherBrowser.Jar.Cookies(u) {
+		cookieHeader += ck.Name + "=" + ck.Value + "; "
+	}
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/ws/rooms/" + code
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": {cookieHeader}},
+	})
+	if err != nil {
+		t.Fatalf("expected reclaimed host to upgrade WebSocket, got %v", err)
+	}
+	_ = wsConn.CloseNow()
+}
+
+func TestSetPresenter_ReturnsParticipantsBarWithShareControls(t *testing.T) {
+	srv, _, rs := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Presenter Room", "screen", "1234", true)
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"MemberB"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	plist, _ := rs.ListParticipants(context.Background(), code)
+	var guestID string
+	for _, p := range plist {
+		if p.DisplayName == "MemberB" {
+			guestID = p.ID
+		}
+	}
+
+	presReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/participants/"+guestID+"/presenter", nil)
+	addCookies(presReq, hostCookies)
+	presRec := httptest.NewRecorder()
+	h.ServeHTTP(presRec, presReq)
+	if presRec.Code != http.StatusOK || !strings.Contains(presRec.Body.String(), "Members (2):") {
+		t.Fatalf("expected participants_bar HTML from Make Presenter, got %d (%s)", presRec.Code, presRec.Body.String())
+	}
+
+	// Stage partial for MemberB must now contain btn-share-start!
+	stageReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/stage", nil)
+	addCookies(stageReq, guestCookies)
+	stageRec := httptest.NewRecorder()
+	h.ServeHTTP(stageRec, stageReq)
+	if !strings.Contains(stageRec.Body.String(), "btn-share-start") {
+		t.Fatal("expected promoted presenter's stage partial to contain Share Screen button")
+	}
+}
+
+func TestRoomTestMode_AllowSectionJumpUsesCombinedTimerAndOOBTimer(t *testing.T) {
+	srv, ts, rs := newTestAppServer(t)
+	h := srv.Handler()
+
+	def := models.TestDefinition{
+		SchemaVersion: "1.0",
+		Title:         "Free Jump Exam",
+		Config:        models.TestConfig{AllowSectionJump: true},
+		Sections: []models.TestSection{
+			{ID: "s1", Title: "S1", DurationSeconds: 60, Questions: []models.TestQuestion{{ID: "q1", Type: models.QuestionTypeMCQ, Prompt: "P1", Options: []string{"A", "B"}, CorrectAnswer: models.StringOrList{"1"}}}},
+			{ID: "s2", Title: "S2", DurationSeconds: 90, Questions: []models.TestQuestion{{ID: "q2", Type: models.QuestionTypeMCQ, Prompt: "P2", Options: []string{"A", "B"}, CorrectAnswer: models.StringOrList{"2"}}}},
+		},
+	}
+	trec, err := ts.Create(context.Background(), "jump-1", def, models.HashSecret("e"), true)
+	if err != nil {
+		t.Fatalf("ts.Create: %v", err)
+	}
+	code, hostCookies := createRoomViaHTTP(t, h, "Jump Room", "test", "2222", true)
+
+	before := time.Now().UTC()
+	startReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/start-test", strings.NewReader(url.Values{"test_id": {trec.ID}}.Encode()))
+	startReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(startReq, hostCookies)
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start-test failed: %d", startRec.Code)
+	}
+
+	room, _ := rs.GetRoom(context.Background(), code)
+	if room.TimerEndsAt == nil || room.TimerEndsAt.Sub(before) < 140*time.Second {
+		t.Fatalf("expected combined timer (~150s), got %v", room.TimerEndsAt)
+	}
+	if !strings.Contains(startRec.Body.String(), `id="room-timer"`) || !strings.Contains(startRec.Body.String(), `hx-swap-oob="true"`) {
+		t.Fatal("expected OOB #room-timer update in stage partial")
+	}
+}
+
+func TestRoom_LockOnSelectPreventsChangingAnswer(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	form := url.Values{
+		"title":          {"Strict Exam"},
+		"mode":           {"screen"},
+		"pin":            {"1234"},
+		"host_name":      {"Host"},
+		"question_count": {"3"},
+		"default_style":  {"mcq_numbers"},
+		"option_count":   {"7"},
+		"lock_on_select": {"1"},
+		"auto_admit":     {"1"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/rooms", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("create room failed: %d", rec.Code)
+	}
+	loc := strings.Split(rec.Header().Get("Location"), "?")[0]
+	code := strings.Split(strings.Trim(loc, "/"), "/")[1]
+	hostCookies := rec.Result().Cookies()
+
+	// Verify 7 options rendered
+	pageReq := httptest.NewRequest(http.MethodGet, "/r/"+code, nil)
+	addCookies(pageReq, hostCookies)
+	pageRec := httptest.NewRecorder()
+	h.ServeHTTP(pageRec, pageReq)
+	if !strings.Contains(pageRec.Body.String(), `value="7"`) {
+		t.Fatal("expected 7 MCQ options rendered on answer sheet")
+	}
+
+	// Select answer "5" for Q1 -> succeeds
+	a1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"5"}}.Encode()))
+	a1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(a1, hostCookies)
+	r1 := httptest.NewRecorder()
+	h.ServeHTTP(r1, a1)
+	if r1.Code != http.StatusOK {
+		t.Fatalf("first answer selection expected 200, got %d", r1.Code)
+	}
+
+	// Attempt to change Q1 to "2" -> rejected with 409 Conflict!
+	a2 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"2"}}.Encode()))
+	a2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(a2, hostCookies)
+	r2 := httptest.NewRecorder()
+	h.ServeHTTP(r2, a2)
+	if r2.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when changing locked answer, got %d", r2.Code)
+	}
+}
+
+func TestRoom_CloseRoomBlocksFurtherJoinsAndAnswers(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Closable Room", "screen", "1234", true)
+
+	closeReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/close", nil)
+	addCookies(closeReq, hostCookies)
+	closeRec := httptest.NewRecorder()
+	h.ServeHTTP(closeRec, closeReq)
+	if closeRec.Code != http.StatusOK && closeRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 200 or 303 closing room, got %d", closeRec.Code)
+	}
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"Late"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	if joinRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone joining closed room, got %d", joinRec.Code)
+	}
+
+	ansReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"1"}}.Encode()))
+	ansReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(ansReq, hostCookies)
+	ansRec := httptest.NewRecorder()
+	h.ServeHTTP(ansRec, ansReq)
+	if ansRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone answering in closed room, got %d", ansRec.Code)
+	}
+}
+
+func TestRoom_DynamicAnswerSheetColsMatchOptionCount(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	createWithOpts := func(opts string) string {
+		form := url.Values{
+			"title":          {"OptRoom"},
+			"mode":           {"screen"},
+			"pin":            {"1234"},
+			"host_name":      {"Host"},
+			"question_count": {"2"},
+			"default_style":  {"mcq_numbers"},
+			"option_count":   {opts},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/rooms", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		loc := strings.Split(rec.Header().Get("Location"), "?")[0]
+		code := strings.Split(strings.Trim(loc, "/"), "/")[1]
+		getReq := httptest.NewRequest(http.MethodGet, "/r/"+code, nil)
+		addCookies(getReq, rec.Result().Cookies())
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		return getRec.Body.String()
+	}
+
+	body3 := createWithOpts("3")
+	if !strings.Contains(body3, `--opt-cols: 3`) {
+		t.Fatalf("expected --opt-cols: 3 for 3-option room")
+	}
+	body5 := createWithOpts("5")
+	if !strings.Contains(body5, `--opt-cols: 5`) {
+		t.Fatalf("expected --opt-cols: 5 for 5-option room")
+	}
+}
