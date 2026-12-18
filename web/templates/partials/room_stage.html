@@ -10,6 +10,38 @@
   <button type="button" id="btn-screen-fullscreen" class="btn btn-ghost btn-sm">Fullscreen</button>
 </div>
 {{end}}
+
+{{if .HasDocs}}
+<div id="doc-stage-wrap" class="doc-stage-wrap" data-room-code="{{.Room.Code}}" data-docs="{{.DocsJSON}}">
+  <div class="doc-toolbar">
+    <div class="btn-row" style="gap:0.4rem;">
+      <span class="badge badge-accent">Study File (Canvas Protected)</span>
+      <span class="muted" style="font-size:0.82rem;">{{len .Room.Docs}} file(s) · Independent page view</span>
+    </div>
+    <div class="btn-row" style="gap:0.35rem;">
+      <button type="button" id="doc-prev-btn" class="btn btn-secondary btn-sm">Prev</button>
+      <span class="tabular" style="font-size:0.84rem; display:inline-flex; align-items:center; gap:0.25rem;">
+        Page <input id="doc-page-input" type="number" min="1" value="1" style="width:54px; padding:0.2rem 0.35rem; text-align:center;"> / <span id="doc-total-pages">1</span>
+      </span>
+      <button type="button" id="doc-next-btn" class="btn btn-secondary btn-sm">Next</button>
+      <button type="button" id="doc-zoom-out" class="btn btn-ghost btn-sm">-</button>
+      <span id="doc-zoom-label" class="muted tabular" style="font-size:0.82rem;">Fit</span>
+      <button type="button" id="doc-zoom-in" class="btn btn-ghost btn-sm">+</button>
+      <button type="button" id="doc-zoom-fit" class="btn btn-ghost btn-sm">Fit</button>
+      {{if .IsHost}}
+      <button type="button" class="btn btn-ghost btn-sm" style="color:var(--danger);"
+        hx-post="/r/{{.Room.Code}}/docs/clear"
+        hx-target="#room-stage-body"
+        hx-swap="innerHTML">Remove File</button>
+      {{end}}
+    </div>
+  </div>
+  <div id="doc-canvas-scroll" class="doc-canvas-scroll">
+    <canvas id="doc-canvas"></canvas>
+  </div>
+</div>
+{{end}}
+
 {{if and (eq .Room.Mode "test") .ActiveTest}}
   <div class="panel-subtle" style="margin-bottom:0.85rem;">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
@@ -70,15 +102,25 @@
   {{end}}
 {{else}}
   <div class="panel-subtle" style="margin-bottom:0.85rem;">
-    <strong>Screen-Share Study Mode</strong>
-    <p class="muted" style="margin:0.25rem 0 0; font-size:0.9rem;">Follow the shared screen above and record your answers privately on the right. Nobody sees others' picks until the host clicks Reveal.</p>
+    <strong>Screen-Share &amp; Study File Mode</strong>
+    <p class="muted" style="margin:0.25rem 0 0; font-size:0.9rem;">Follow the shared screen or uploaded study file and record your answers privately on the right. Nobody sees others' picks until the host clicks Reveal.</p>
   </div>
 {{end}}
 
 {{if .IsHost}}
 <details class="panel-subtle" style="margin-top:0.75rem;">
-  <summary>Host Session Controls (Switch Mode / Sheet Setup / Launch AI Test)</summary>
-  <div class="grid-2" style="margin-top:0.75rem; gap:0.85rem;">
+  <summary>Host Session Controls (Upload PDF/Images/MD · Sheet Setup · AI Test)</summary>
+
+  <div class="panel" style="margin-top:0.75rem; padding:0.9rem;">
+    <h4 style="margin-top:0;">Upload Study Material (PDF, Images, or .md)</h4>
+    <p class="muted" style="font-size:0.84rem; margin-bottom:0.5rem;">Members flip pages independently on a protected canvas (blocks text-scanner extensions like Yomitan). Upload 1 PDF, 1 <code>.md</code>, or multiple images.</p>
+    <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+      <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" required style="flex:1; min-width:220px;">
+      <button type="submit" class="btn btn-primary btn-sm">Upload to Room</button>
+    </form>
+  </div>
+
+  <div class="grid-2" style="margin-top:0.85rem; gap:0.85rem;">
     <form hx-post="/r/{{.Room.Code}}/config-sheet" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
       <h4 style="margin-top:0;">Configure Screen Answer Sheet</h4>
       <div class="grid-3">
@@ -88,8 +130,8 @@
       </div>
       <div class="grid-2">
         <div class="field">
-          <label>Default Answer Type</label>
-          <select name="default_style">
+          <label for="stage_default_style">Default Answer Type</label>
+          <select id="stage_default_style" name="default_style">
             <option value="mcq_numbers" {{if eq .Room.Sheet.DefaultStyle "mcq_numbers"}}selected{{end}}>MCQ: Numbers (1, 2, 3...)</option>
             <option value="mcq_letters" {{if eq .Room.Sheet.DefaultStyle "mcq_letters"}}selected{{end}}>MCQ: Letters (A, B, C...)</option>
             <option value="true_false" {{if eq .Room.Sheet.DefaultStyle "true_false"}}selected{{end}}>True / False</option>
@@ -97,10 +139,17 @@
             <option value="text" {{if eq .Room.Sheet.DefaultStyle "text"}}selected{{end}}>Short Text</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field" data-mcq-toggle-for="stage_default_style">
           <label>MCQ Options (2–26)</label>
           <input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}">
         </div>
+      </div>
+      <div class="field">
+        <label>Answer Reveal Timing</label>
+        <select name="reveal_mode">
+          <option value="end" {{if ne .Room.Sheet.RevealMode "per_question"}}selected{{end}}>Reveal all answers at the end</option>
+          <option value="per_question" {{if eq .Room.Sheet.RevealMode "per_question"}}selected{{end}}>Reveal after each question</option>
+        </select>
       </div>
       <div class="field">
         <label class="check-row">
@@ -109,14 +158,14 @@
         </label>
       </div>
       <div class="field">
-        <label>Optional Answer Key (leave blank to enter at the end)</label>
+        <label>Optional Answer Key (leave blank to enter later)</label>
         <input type="text" name="answer_key" placeholder="Optional: 1:2, 2:4...">
       </div>
       <button type="submit" class="btn btn-secondary btn-sm">Apply Sheet &amp; Start Round</button>
     </form>
 
     <form hx-post="/r/{{.Room.Code}}/start-test" hx-target="#room-stage-body" hx-swap="innerHTML">
-      <h4 style="margin-top:0;">Launch Structured / AI Test</h4>
+      <h4 style="margin-top:0;">Launch Structured / AI Test <span class="badge badge-warn" style="font-size:0.7rem;">Beta</span></h4>
       <div class="field">
         <label>Pick Saved or Public Test (or paste ID / URL)</label>
         <input list="room-test-options" name="test_id" placeholder="Select or paste test ID (e.g. sample-lang)" required>

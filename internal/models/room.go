@@ -25,6 +25,17 @@ const (
 	StyleText        AnswerStyle = "text"
 )
 
+const (
+	RevealEnd         = "end"
+	RevealPerQuestion = "per_question"
+)
+
+type RoomDocFile struct {
+	StoredName   string `json:"stored_name"`
+	OriginalName string `json:"original_name"`
+	Kind         string `json:"kind"` // "pdf" | "image" | "markdown"
+}
+
 type SheetQuestion struct {
 	Key     string   `json:"key"`
 	Label   string   `json:"label,omitempty"`
@@ -35,14 +46,17 @@ type SheetQuestion struct {
 }
 
 type SheetConfig struct {
-	StartNumber     int               `json:"start_number"`
-	DefaultStyle    string            `json:"default_style"`
-	OptionCount     int               `json:"option_count,omitempty"`
-	AllowEditOnLock bool              `json:"allow_edit_until_reveal"`
-	LockOnSelect    bool              `json:"lock_on_select,omitempty"`
-	DurationSeconds int               `json:"duration_seconds"`
-	Questions       []SheetQuestion   `json:"questions"`
-	AnswerKey       map[string]string `json:"answer_key,omitempty"`
+	StartNumber         int               `json:"start_number"`
+	DefaultStyle        string            `json:"default_style"`
+	OptionCount         int               `json:"option_count,omitempty"`
+	AllowEditOnLock     bool              `json:"allow_edit_until_reveal"`
+	LockOnSelect        bool              `json:"lock_on_select,omitempty"`
+	RevealMode          string            `json:"reveal_mode,omitempty"` // "end" | "per_question"
+	ActiveQuestionIndex int               `json:"active_question_index,omitempty"`
+	RevealedQuestions   map[string]bool   `json:"revealed_questions,omitempty"`
+	DurationSeconds     int               `json:"duration_seconds"`
+	Questions           []SheetQuestion   `json:"questions"`
+	AnswerKey           map[string]string `json:"answer_key,omitempty"`
 }
 
 // OptionsForStyle returns display options for a sheet question style and arbitrary option count (2..26).
@@ -123,14 +137,17 @@ func BuildDefaultSheet(startNumber, count int, defaultStyle string, optionCount 
 		key = map[string]string{}
 	}
 	return SheetConfig{
-		StartNumber:     startNumber,
-		DefaultStyle:    defaultStyle,
-		OptionCount:     optionCount,
-		AllowEditOnLock: allowEdit,
-		LockOnSelect:    lockOnSelect,
-		DurationSeconds: durationSeconds,
-		Questions:       questions,
-		AnswerKey:       key,
+		StartNumber:         startNumber,
+		DefaultStyle:        defaultStyle,
+		OptionCount:         optionCount,
+		AllowEditOnLock:     allowEdit,
+		LockOnSelect:        lockOnSelect,
+		RevealMode:          RevealEnd,
+		ActiveQuestionIndex: 0,
+		RevealedQuestions:   map[string]bool{},
+		DurationSeconds:     durationSeconds,
+		Questions:           questions,
+		AnswerKey:           key,
 	}
 }
 

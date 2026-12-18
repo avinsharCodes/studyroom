@@ -1,72 +1,32 @@
 {{define "answer_sheet.html"}}
-<div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="false" hidden></div>
+<div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="{{if and .IsPerQuestion .ActiveQRevealed}}true{{else}}false{{end}}" hidden></div>
 {{if .IsPartial}}
 <span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
 {{end}}
-<div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
-  <h2 style="margin:0;">Your Answer Sheet</h2>
-  <div class="btn-row">
-    {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
-    <span class="badge">Blind Mode</span>
-  </div>
-</div>
 
-<form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
-  {{if and (eq .Room.Mode "test") .ActiveTest}}
-    {{range $sec := .VisibleSections}}
-      <div class="muted" style="font-size:0.82rem; font-weight:600; margin-bottom:0.4rem;">{{$sec.Title}}</div>
-      {{range $q := $sec.Questions}}
-      {{$cur := index $.MyAnswers $q.ID}}
-      {{$isLocked := and $.LockOnSelect (ne $cur "")}}
-      <div class="sheet-row">
-        <div class="sheet-row-head">
-          <strong>{{$q.ID}}</strong>
-          <div class="btn-row">
-            {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
-            <span class="muted" style="font-size:0.78rem;">{{$q.Type}}</span>
-          </div>
-        </div>
-        {{if $isLocked}}<input type="hidden" name="q_{{$q.ID}}" value="{{$cur}}">{{end}}
-        {{if eq $q.Type "mcq"}}
-          <div class="mcq-options">
-            {{range $oi, $opt := $q.Options}}
-            {{$val := printf "%d" (add1 $oi)}}
-            <label class="mcq-chip">
-              <input type="radio" name="q_{{$q.ID}}" value="{{$val}}" {{if eq $cur $val}}checked{{end}} {{if $isLocked}}disabled{{end}}
-                hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
-                {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
-              <span>{{add1 $oi}}</span>
-            </label>
-            {{end}}
-          </div>
-        {{else if eq $q.Type "numeric"}}
-          <div style="display:flex; gap:0.4rem;">
-            <input type="number" step="any" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
-            {{if and $.LockOnSelect (not $isLocked)}}
-            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
-            {{end}}
-          </div>
-        {{else}}
-          <div style="display:flex; gap:0.4rem;">
-            <input type="text" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
-            {{if and $.LockOnSelect (not $isLocked)}}
-            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
-            {{end}}
-          </div>
-        {{end}}
-      </div>
-      {{end}}
-    {{end}}
-  {{else}}
-    {{range $sq := .Room.Sheet.Questions}}
-    {{$cur := index $.MyAnswers $sq.Key}}
-    {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+{{if and .IsPerQuestion .ActiveQuestion}}
+  {{$sq := .ActiveQuestion}}
+  {{$cur := index $.MyAnswers $sq.Key}}
+  {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+    <div>
+      <h2 style="margin:0;">Question {{.ActiveQuestionNum}} of {{.TotalQuestions}}</h2>
+      <span class="muted tabular" style="font-size:0.82rem;">Answered {{$sq.Label}}: {{.ActiveQAnsweredCount}} / {{len .Admitted}}</span>
+    </div>
+    <div class="btn-row">
+      {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
+      <span class="badge badge-accent">Per-Question</span>
+    </div>
+  </div>
+
+  <form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
     <div class="sheet-row">
       <div class="sheet-row-head">
         <strong class="tabular">{{$sq.Label}}</strong>
         <div class="btn-row">
           {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
-          {{if $.IsHost}}<span class="muted" style="font-size:0.76rem;">{{$sq.Type}}</span>{{end}}
+          <span class="muted" style="font-size:0.76rem;">{{$sq.Type}}</span>
         </div>
       </div>
       {{if $isLocked}}<input type="hidden" name="q_{{$sq.Key}}" value="{{$cur}}">{{end}}
@@ -75,8 +35,7 @@
           {{range $opt := $sq.Options}}
           <label class="mcq-chip">
             <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{end}}
-              hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
-              {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+              hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
             <span>{{$opt}}</span>
           </label>
           {{end}}
@@ -84,27 +43,219 @@
       {{else if eq $sq.Type "numeric"}}
         <div style="display:flex; gap:0.4rem;">
           <input type="number" step="any" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
-          {{if and $.LockOnSelect (not $isLocked)}}
-          <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
-          {{end}}
+          <button type="submit" class="btn btn-secondary btn-sm">Submit</button>
         </div>
       {{else}}
         <div style="display:flex; gap:0.4rem;">
           <input type="text" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
-          {{if and $.LockOnSelect (not $isLocked)}}
-          <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
-          {{end}}
+          <button type="submit" class="btn btn-secondary btn-sm">Submit</button>
         </div>
       {{end}}
     </div>
+  </form>
+
+  {{if .ActiveQRevealed}}
+    {{if .PerQActiveRow}}
+    <div class="panel-subtle" style="margin-top:0.75rem;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
+        <strong>{{$sq.Label}} Revealed Answers</strong>
+        {{if .PerQActiveRow.OfficialAnswer}}<span class="badge badge-success">Official: {{.PerQActiveRow.OfficialAnswer}}</span>{{end}}
+      </div>
+      <div class="table-scroll" style="margin-bottom:0.65rem;">
+        <table class="matrix">
+          <thead><tr><th>Member</th><th>Answer</th>{{if $.IsHost}}<th>Mark</th>{{end}}</tr></thead>
+          <tbody>
+            {{range $i, $p := $.Admitted}}
+            {{$cell := index $.PerQActiveRow.Cells $i}}
+            <tr>
+              <td><strong>{{$p.DisplayName}}</strong></td>
+              <td class="{{if $cell.HasGrade}}{{if $cell.IsCorrect}}cell-correct{{else}}cell-wrong{{end}}{{end}}">
+                {{if $cell.Value}}{{$cell.Value}}{{else}}<span class="muted">—</span>{{end}}
+              </td>
+              {{if $.IsHost}}
+              <td>
+                <span class="btn-row" style="gap:0.2rem;">
+                  <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.35rem; font-size:0.74rem;"
+                    hx-post="/r/{{$.Room.Code}}/grade"
+                    hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$sq.Key}}","correct":"1"}'
+                    hx-target="#answer-sheet-pane" hx-swap="innerHTML">✓</button>
+                  <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.35rem; font-size:0.74rem;"
+                    hx-post="/r/{{$.Room.Code}}/grade"
+                    hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$sq.Key}}","correct":"0"}'
+                    hx-target="#answer-sheet-pane" hx-swap="innerHTML">✕</button>
+                </span>
+              </td>
+              {{end}}
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+
+      {{if .IsHost}}
+      <form hx-post="/r/{{.Room.Code}}/question-key" hx-target="#answer-sheet-pane" hx-swap="innerHTML" style="display:flex; gap:0.4rem; margin-bottom:0.6rem;">
+        <input type="hidden" name="q_key" value="{{$sq.Key}}">
+        <input type="text" name="official" value="{{.PerQActiveRow.OfficialAnswer}}" placeholder="Enter official answer for {{$sq.Label}}..." style="flex:1;">
+        <button type="submit" class="btn btn-secondary btn-sm">Grade</button>
+      </form>
+      {{end}}
+    </div>
     {{end}}
+
+    {{if .IsHost}}
+    <div style="margin-top:0.75rem;">
+      {{if .HasNextQuestion}}
+      <button type="button" class="btn btn-primary" style="width:100%;"
+        hx-post="/r/{{.Room.Code}}/next-question"
+        hx-target="#answer-sheet-pane"
+        hx-swap="innerHTML">Next Question →</button>
+      {{else}}
+      <button type="button" class="btn btn-primary" style="width:100%;"
+        hx-post="/r/{{.Room.Code}}/reveal"
+        hx-target="#answer-sheet-pane"
+        hx-swap="innerHTML">Finish &amp; Show Full Matrix</button>
+      {{end}}
+    </div>
+    {{end}}
+  {{else if .IsHost}}
+    <form hx-post="/r/{{.Room.Code}}/reveal-question" hx-target="#answer-sheet-pane" hx-swap="innerHTML" class="panel-subtle" style="margin-top:0.75rem;">
+      <input type="hidden" name="q_key" value="{{$sq.Key}}">
+      <div class="field" style="margin-bottom:0.5rem;">
+        <label style="font-size:0.82rem;">Optional Official Answer for {{$sq.Label}} (can also enter after reveal)</label>
+        <input type="text" name="official" placeholder="Leave blank or enter answer...">
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;">Reveal {{$sq.Label}}</button>
+    </form>
   {{end}}
 
-  <div class="btn-row" style="margin-top:0.85rem;">
-    <button type="submit" class="btn btn-secondary" style="flex:1;">Save Draft</button>
-    <button type="submit" name="lock" value="1" class="btn btn-primary" style="flex:1;">Submit Final</button>
+  {{if .PerQRevealedRows}}
+  <details style="margin-top:0.9rem;">
+    <summary style="font-size:0.86rem;">Previously Revealed ({{len .PerQRevealedRows}})</summary>
+    <div class="table-scroll" style="margin-top:0.5rem;">
+      <table class="matrix">
+        <thead>
+          <tr><th>Q</th><th>Official</th>{{range .Admitted}}<th>{{.DisplayName}}</th>{{end}}</tr>
+        </thead>
+        <tbody>
+          {{range $r := .PerQRevealedRows}}
+          <tr>
+            <td><strong>{{$r.Label}}</strong></td>
+            <td>{{if $r.OfficialAnswer}}{{$r.OfficialAnswer}}{{else}}<span class="muted">—</span>{{end}}</td>
+            {{range $c := $r.Cells}}
+            <td class="{{if $c.HasGrade}}{{if $c.IsCorrect}}cell-correct{{else}}cell-wrong{{end}}{{end}}">{{if $c.Value}}{{$c.Value}}{{else}}—{{end}}</td>
+            {{end}}
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {{end}}
+
+{{else}}
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Your Answer Sheet</h2>
+    <div class="btn-row">
+      {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
+      <span class="badge">Blind Mode</span>
+    </div>
   </div>
-</form>
+
+  <form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
+    {{if and (eq .Room.Mode "test") .ActiveTest}}
+      {{range $sec := .VisibleSections}}
+        <div class="muted" style="font-size:0.82rem; font-weight:600; margin-bottom:0.4rem;">{{$sec.Title}}</div>
+        {{range $q := $sec.Questions}}
+        {{$cur := index $.MyAnswers $q.ID}}
+        {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+        <div class="sheet-row">
+          <div class="sheet-row-head">
+            <strong>{{$q.ID}}</strong>
+            <div class="btn-row">
+              {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
+              <span class="muted" style="font-size:0.78rem;">{{$q.Type}}</span>
+            </div>
+          </div>
+          {{if $isLocked}}<input type="hidden" name="q_{{$q.ID}}" value="{{$cur}}">{{end}}
+          {{if eq $q.Type "mcq"}}
+            <div class="mcq-options">
+              {{range $oi, $opt := $q.Options}}
+              {{$val := printf "%d" (add1 $oi)}}
+              <label class="mcq-chip">
+                <input type="radio" name="q_{{$q.ID}}" value="{{$val}}" {{if eq $cur $val}}checked{{end}} {{if $isLocked}}disabled{{end}}
+                  hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
+                  {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+                <span>{{add1 $oi}}</span>
+              </label>
+              {{end}}
+            </div>
+          {{else if eq $q.Type "numeric"}}
+            <div style="display:flex; gap:0.4rem;">
+              <input type="number" step="any" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
+              {{if and $.LockOnSelect (not $isLocked)}}
+              <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+              {{end}}
+            </div>
+          {{else}}
+            <div style="display:flex; gap:0.4rem;">
+              <input type="text" name="q_{{$q.ID}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
+              {{if and $.LockOnSelect (not $isLocked)}}
+              <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+              {{end}}
+            </div>
+          {{end}}
+        </div>
+        {{end}}
+      {{end}}
+    {{else}}
+      {{range $sq := .Room.Sheet.Questions}}
+      {{$cur := index $.MyAnswers $sq.Key}}
+      {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+      <div class="sheet-row">
+        <div class="sheet-row-head">
+          <strong class="tabular">{{$sq.Label}}</strong>
+          <div class="btn-row">
+            {{if $isLocked}}<span class="badge badge-warn">Locked</span>{{end}}
+            {{if $.IsHost}}<span class="muted" style="font-size:0.76rem;">{{$sq.Type}}</span>{{end}}
+          </div>
+        </div>
+        {{if $isLocked}}<input type="hidden" name="q_{{$sq.Key}}" value="{{$cur}}">{{end}}
+        {{if eq $sq.Type "mcq"}}
+          <div class="mcq-options">
+            {{range $opt := $sq.Options}}
+            <label class="mcq-chip">
+              <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{end}}
+                hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
+                {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+              <span>{{$opt}}</span>
+            </label>
+            {{end}}
+          </div>
+        {{else if eq $sq.Type "numeric"}}
+          <div style="display:flex; gap:0.4rem;">
+            <input type="number" step="any" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
+            {{if and $.LockOnSelect (not $isLocked)}}
+            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+            {{end}}
+          </div>
+        {{else}}
+          <div style="display:flex; gap:0.4rem;">
+            <input type="text" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
+            {{if and $.LockOnSelect (not $isLocked)}}
+            <button type="submit" class="btn btn-secondary btn-sm">Lock</button>
+            {{end}}
+          </div>
+        {{end}}
+      </div>
+      {{end}}
+    {{end}}
+
+    <div class="btn-row" style="margin-top:0.85rem;">
+      <button type="submit" class="btn btn-secondary" style="flex:1;">Save Draft</button>
+      <button type="submit" name="lock" value="1" class="btn btn-primary" style="flex:1;">Submit Final</button>
+    </div>
+  </form>
+{{end}}
 
 {{if and .IsHost (ne .Room.Mode "test")}}
 <details style="margin-top:0.9rem;">
@@ -112,21 +263,23 @@
   <form hx-post="/r/{{.Room.Code}}/add-question" hx-target="#answer-sheet-pane" hx-swap="innerHTML" style="margin-top:0.55rem;" class="panel-subtle">
     <div class="grid-3" style="gap:0.45rem;">
       <input type="text" name="label" placeholder="Label (e.g. Q11)">
-      <select name="style">
+      <select id="add_q_style" name="style">
         <option value="mcq_numbers">MCQ Numbers</option>
         <option value="mcq_letters">MCQ Letters</option>
         <option value="true_false">True / False</option>
         <option value="numeric">Numeric</option>
         <option value="text">Short Text</option>
       </select>
-      <input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}" title="MCQ option count">
+      <div data-mcq-toggle-for="add_q_style">
+        <input type="number" name="option_count" min="2" max="26" value="{{if gt .Room.Sheet.OptionCount 1}}{{.Room.Sheet.OptionCount}}{{else}}4{{end}}" title="MCQ option count">
+      </div>
     </div>
     <button type="submit" class="btn btn-secondary btn-sm" style="margin-top:0.45rem; width:100%;">+ Append Question</button>
   </form>
 </details>
 {{end}}
 
-{{if .IsHost}}
+{{if and .IsHost (not .IsPerQuestion)}}
 <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
 <button type="button" class="btn btn-primary" style="width:100%;"
   hx-post="/r/{{.Room.Code}}/reveal"

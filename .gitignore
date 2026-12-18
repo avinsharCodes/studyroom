@@ -1,7 +1,28 @@
-# Local runtime data and build artifacts
+# Local runtime data, SQLite files, and uploaded PDFs/images/audio
 data/
-bin/
-.superpowers/
+uploads/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+
+# Build artifacts and Go test/coverage outputs
+bin/
+studyroom
+*.exe
+*.test
+*.out
+coverage.*
+
+# Environment secrets and OS/editor/agent scratch files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.log
+tmp/
+.superpowers/
+.impeccable/
+.agents/

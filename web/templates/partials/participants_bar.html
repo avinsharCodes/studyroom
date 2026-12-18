@@ -1,32 +1,61 @@
 {{define "participants_bar.html"}}
-<div class="panel" style="padding:0.65rem 0.9rem; display:flex; flex-wrap:wrap; align-items:center; gap:0.55rem;">
-  <span class="muted" style="font-size:0.84rem; font-weight:600;">Members ({{len .Admitted}}):</span>
-  {{range .Admitted}}
-    {{$st := index $.Statuses .ID}}
-    <div class="badge" style="padding:0.25rem 0.6rem; gap:0.45rem;">
-      <strong>{{.DisplayName}}</strong>
-      {{if eq .ID $.Room.PresenterParticipantID}}<span class="badge badge-accent" style="font-size:0.7rem;">Presenter</span>{{end}}
-      {{if $st.IsLocked}}
-        <span class="badge badge-success" style="font-size:0.7rem;">Submitted ({{$st.AnsweredCount}})</span>
-      {{else if gt $st.AnsweredCount 0}}
-        <span class="badge badge-warn tabular" style="font-size:0.7rem;">Answering ({{$st.AnsweredCount}})</span>
-      {{else}}
-        <span class="muted" style="font-size:0.72rem;">Ready</span>
-      {{end}}
-
-      {{if and $.IsHost (ne .Role "host")}}
-        {{if ne .ID $.Room.PresenterParticipantID}}
-        <button type="button" class="btn btn-ghost btn-sm" style="padding:0.1rem 0.35rem; font-size:0.72rem;"
-          hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/presenter"
-          hx-target="#participants-bar" hx-swap="innerHTML"
-          title="Allow this member to share their screen">Make Presenter</button>
+<div class="panel" style="padding:0.72rem 1rem; display:flex; flex-direction:column; gap:0.55rem;">
+  <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem;">
+    <div class="btn-row" style="gap:0.5rem;">
+      <span class="badge tabular"><strong>Connected:</strong> {{.ConnectedCount}} / {{len .Admitted}}</span>
+      {{if .IsPerQuestion}}
+        <span class="badge badge-accent tabular"><strong>Answered {{.ActiveQLabel}}:</strong> {{.ActiveQAnsweredCount}} / {{len .Admitted}}</span>
+        {{if .AllAnsweredActiveQ}}
+          <span class="badge badge-success">All members answered {{.ActiveQLabel}}</span>
         {{end}}
-        <button type="button" class="btn btn-ghost btn-sm" style="padding:0.1rem 0.35rem; font-size:0.72rem; color:var(--danger);"
-          hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/kick"
-          hx-target="#waiting-list-box" hx-swap="innerHTML"
-          title="Remove from room">Kick</button>
+      {{else}}
+        <span class="badge badge-accent tabular"><strong>Submitted:</strong> {{.SubmittedCount}} / {{len .Admitted}}</span>
+        {{if .AllSubmitted}}
+          <span class="badge badge-success">All members submitted</span>
+        {{end}}
       {{end}}
     </div>
-  {{end}}
+    <span class="muted" style="font-size:0.82rem;">Members ({{len .Admitted}}):</span>
+  </div>
+
+  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem;">
+    {{range .Admitted}}
+      {{$st := index $.Statuses .ID}}
+      {{$online := index $.ConnectedMap .ID}}
+      <div class="badge" style="padding:0.25rem 0.65rem; gap:0.45rem;">
+        <span class="presence-dot{{if $online}} is-online{{end}}" title="{{if $online}}Online{{else}}Offline{{end}}"></span>
+        <strong>{{.DisplayName}}</strong>
+        {{if eq .ID $.Room.PresenterParticipantID}}<span class="badge badge-accent" style="font-size:0.7rem;">Presenter</span>{{end}}
+        {{if $.IsPerQuestion}}
+          {{if index $.ActiveQAnsweredMap .ID}}
+            <span class="badge badge-success" style="font-size:0.7rem;">Answered</span>
+          {{else}}
+            <span class="muted" style="font-size:0.72rem;">Waiting</span>
+          {{end}}
+        {{else}}
+          {{if $st.IsLocked}}
+            <span class="badge badge-success" style="font-size:0.7rem;">Submitted ({{$st.AnsweredCount}})</span>
+          {{else if gt $st.AnsweredCount 0}}
+            <span class="badge badge-warn tabular" style="font-size:0.7rem;">Answering ({{$st.AnsweredCount}})</span>
+          {{else}}
+            <span class="muted" style="font-size:0.72rem;">Ready</span>
+          {{end}}
+        {{end}}
+
+        {{if and $.IsHost (ne .Role "host")}}
+          {{if ne .ID $.Room.PresenterParticipantID}}
+          <button type="button" class="btn btn-ghost btn-sm" style="padding:0.1rem 0.35rem; font-size:0.72rem;"
+            hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/presenter"
+            hx-target="#participants-bar" hx-swap="innerHTML"
+            title="Allow this member to share their screen">Make Presenter</button>
+          {{end}}
+          <button type="button" class="btn btn-ghost btn-sm" style="padding:0.1rem 0.35rem; font-size:0.72rem; color:var(--danger);"
+            hx-post="/r/{{$.Room.Code}}/participants/{{.ID}}/kick"
+            hx-target="#waiting-list-box" hx-swap="innerHTML"
+            title="Remove from room">Kick</button>
+        {{end}}
+      </div>
+    {{end}}
+  </div>
 </div>
 {{end}}

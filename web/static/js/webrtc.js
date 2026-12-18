@@ -139,6 +139,8 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.type === "sync" && Array.isArray(msg.targets)) {
         msg.targets.forEach(refreshTarget);
+      } else if (msg.type === "presence") {
+        refreshTarget("participants");
       } else if (msg.type === "kicked" || msg.type === "room_closed") {
         window.location.reload();
       } else if (msg.type === "rtc_viewer_joined") {

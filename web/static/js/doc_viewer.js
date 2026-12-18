@@ -1,0 +1,376 @@
+(function () {
+  var state = {
+    roomCode: "",
+    docsKey: "",
+    docs: [],
+    kind: "",
+    pdfDoc: null,
+    mdPages: [],
+    page: 1,
+    totalPages: 1,
+    zoom: 1.0,
+    fitWidth: true,
+    renderSeq: 0,
+    activeTask: null
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function storageKey() {
+    return "sr_doc_page_" + state.roomCode;
+  }
+
+  function savePage() {
+    try { sessionStorage.setItem(storageKey(), String(state.page)); } catch (e) {}
+  }
+
+  function loadSavedPage() {
+    try {
+      var v = parseInt(sessionStorage.getItem(storageKey()) || "1", 10);
+      return isNaN(v) || v < 1 ? 1 : v;
+    } catch (e) { return 1; }
+  }
+
+  function updateControls() {
+    var curEl = el("doc-page-input");
+    var totEl = el("doc-total-pages");
+    var zoomEl = el("doc-zoom-label");
+    var prevBtn = el("doc-prev-btn");
+    var nextBtn = el("doc-next-btn");
+    if (curEl) curEl.value = String(state.page);
+    if (totEl) totEl.textContent = String(state.totalPages);
+    if (zoomEl) zoomEl.textContent = state.fitWidth ? "Fit" : Math.round(state.zoom * 100) + "%";
+    if (prevBtn) prevBtn.disabled = state.page <= 1;
+    if (nextBtn) nextBtn.disabled = state.page >= state.totalPages;
+  }
+
+  function themeColors() {
+    var cs = getComputedStyle(document.documentElement);
+    return {
+      bg: cs.getPropertyValue("--surface").trim() || "#ffffff",
+      text: cs.getPropertyValue("--text").trim() || "#0f172a",
+      muted: cs.getPropertyValue("--text-muted").trim() || "#475569",
+      accent: cs.getPropertyValue("--accent").trim() || "#254b85",
+      codeBg: cs.getPropertyValue("--surface-2").trim() || "#e3e9f2",
+      border: cs.getPropertyValue("--border").trim() || "#cdd6e4"
+    };
+  }
+
+  function wrapCanvasText(ctx, text, maxWidth) {
+    var lines = [];
+    var current = "";
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      var next = current + ch;
+      if (ctx.measureText(next).width > maxWidth && current.length > 0) {
+        // Break at last space for Latin words if available near the end
+        var lastSpace = current.lastIndexOf(" ");
+        if (lastSpace > current.length * 0.55 && ch !== " ") {
+          lines.push(current.slice(0, lastSpace));
+          current = current.slice(lastSpace + 1) + ch;
+        } else {
+          lines.push(current);
+          current = ch === " " ? "" : ch;
+        }
+      } else {
+        current = next;
+      }
+    }
+    if (current.length > 0 || lines.length === 0) {
+      lines.push(current);
+    }
+    return lines;
+  }
+
+  function paginateMarkdown(text) {
+    var pageW = 820;
+    var pageH = 1040;
+    var padX = 44;
+    var padY = 44;
+    var maxW = pageW - padX * 2;
+    var maxY = pageH - padY;
+
+    var off = document.createElement("canvas");
+    var ctx = off.getContext("2d");
+    var rawLines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    var pages = [[]];
+    var y = padY;
+    var inCode = false;
+
+    function pushEntry(entry, height) {
+      if (y + height > maxY && pages[pages.length - 1].length > 0) {
+        pages.push([]);
+        y = padY;
+      }
+      entry.y = y;
+      pages[pages.length - 1].push(entry);
+      y += height;
+    }
+
+    for (var i = 0; i < rawLines.length; i++) {
+      var line = rawLines[i];
+      var trimmed = line.trim();
+      if (trimmed.indexOf("```") === 0) {
+        inCode = !inCode;
+        y += 6;
+        continue;
+      }
+      if (inCode) {
+        ctx.font = "14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+        var codeWrapped = wrapCanvasText(ctx, line, maxW - 16);
+        for (var ci = 0; ci < codeWrapped.length; ci++) {
+          pushEntry({ kind: "code", text: codeWrapped[ci], font: ctx.font, x: padX + 8 }, 20);
+        }
+        continue;
+      }
+      if (trimmed === "") {
+        y += 12;
+        continue;
+      }
+      var font = '16px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif';
+      var lineH = 25;
+      var kind = "p";
+      var indent = 0;
+      var display = line;
+      if (trimmed.indexOf("### ") === 0) {
+        font = '700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif';
+        lineH = 28;
+        kind = "h";
+        display = trimmed.slice(4);
+      } else if (trimmed.indexOf("## ") === 0) {
+        font = '700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif';
+        lineH = 32;
+        kind = "h";
+        display = trimmed.slice(3);
+      } else if (trimmed.indexOf("# ") === 0) {
+        font = '700 25px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif';
+        lineH = 36;
+        kind = "h";
+        display = trimmed.slice(2);
+      } else if (trimmed.indexOf("> ") === 0) {
+        kind = "quote";
+        indent = 16;
+        display = trimmed.slice(2);
+      } else if (/^[-*+]\s+/.test(trimmed)) {
+        indent = 18;
+        display = "• " + trimmed.replace(/^[-*+]\s+/, "");
+      }
+      display = display.replace(/\*\*(.*?)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+      ctx.font = font;
+      var wrapped = wrapCanvasText(ctx, display, maxW - indent);
+      for (var wi = 0; wi < wrapped.length; wi++) {
+        pushEntry({ kind: kind, text: wrapped[wi], font: font, x: padX + indent }, lineH);
+      }
+      if (kind === "h") y += 6;
+    }
+
+    return { pages: pages, width: pageW, height: pageH };
+  }
+
+  function containerScale(naturalW) {
+    var wrap = el("doc-canvas-scroll");
+    if (!state.fitWidth || !wrap || naturalW <= 0) {
+      return state.zoom;
+    }
+    var avail = Math.max(260, wrap.clientWidth - 24);
+    return Math.min(2.5, Math.max(0.4, avail / naturalW));
+  }
+
+  async function renderCurrentPage() {
+    var canvas = el("doc-canvas");
+    if (!canvas) return;
+    var seq = ++state.renderSeq;
+    var dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    var ctx = canvas.getContext("2d");
+
+    if (state.kind === "pdf" && state.pdfDoc) {
+      if (state.activeTask && state.activeTask.cancel) {
+        try { state.activeTask.cancel(); } catch (e) {}
+      }
+      var pdfPage = await state.pdfDoc.getPage(state.page);
+      if (seq !== state.renderSeq) return;
+      var baseVP = pdfPage.getViewport({ scale: 1 });
+      var scale = containerScale(baseVP.width);
+      var vp = pdfPage.getViewport({ scale: scale * dpr });
+      canvas.width = Math.floor(vp.width);
+      canvas.height = Math.floor(vp.height);
+      canvas.style.width = Math.floor(vp.width / dpr) + "px";
+      canvas.style.height = Math.floor(vp.height / dpr) + "px";
+      var task = pdfPage.render({ canvasContext: ctx, viewport: vp });
+      state.activeTask = task;
+      try { await task.promise; } catch (e) {}
+      updateControls();
+      return;
+    }
+
+    if (state.kind === "image" && state.docs[state.page - 1]) {
+      var imgUrl = "/r/" + state.roomCode + "/docs/" + (state.page - 1);
+      var resp = await fetch(imgUrl, { credentials: "same-origin" });
+      if (!resp.ok || seq !== state.renderSeq) return;
+      var blob = await resp.blob();
+      var objUrl = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function () {
+        if (seq !== state.renderSeq) {
+          URL.revokeObjectURL(objUrl);
+          return;
+        }
+        var scale = containerScale(img.naturalWidth);
+        var cssW = Math.floor(img.naturalWidth * scale);
+        var cssH = Math.floor(img.naturalHeight * scale);
+        canvas.width = Math.floor(cssW * dpr);
+        canvas.height = Math.floor(cssH * dpr);
+        canvas.style.width = cssW + "px";
+        canvas.style.height = cssH + "px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        ctx.drawImage(img, 0, 0, cssW, cssH);
+        URL.revokeObjectURL(objUrl);
+        updateControls();
+      };
+      img.src = objUrl;
+      return;
+    }
+
+    if (state.kind === "markdown" && state.mdPages.pages) {
+      var pIdx = Math.min(state.page - 1, state.mdPages.pages.length - 1);
+      var entries = state.mdPages.pages[pIdx] || [];
+      var w = state.mdPages.width;
+      var h = state.mdPages.height;
+      var scale = containerScale(w);
+      var cssW = Math.floor(w * scale);
+      var cssH = Math.floor(h * scale);
+      canvas.width = Math.floor(cssW * dpr);
+      canvas.height = Math.floor(cssH * dpr);
+      canvas.style.width = cssW + "px";
+      canvas.style.height = cssH + "px";
+      ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
+
+      var colors = themeColors();
+      ctx.fillStyle = colors.bg;
+      ctx.fillRect(0, 0, w, h);
+      ctx.textBaseline = "top";
+      for (var i = 0; i < entries.length; i++) {
+        var it = entries[i];
+        if (it.kind === "code") {
+          ctx.fillStyle = colors.codeBg;
+          ctx.fillRect(44, it.y - 2, w - 88, 22);
+          ctx.fillStyle = colors.text;
+        } else if (it.kind === "quote") {
+          ctx.fillStyle = colors.accent;
+          ctx.fillRect(44, it.y, 3, 20);
+          ctx.fillStyle = colors.muted;
+        } else if (it.kind === "h") {
+          ctx.fillStyle = colors.accent;
+        } else {
+          ctx.fillStyle = colors.text;
+        }
+        ctx.font = it.font;
+        ctx.fillText(it.text, it.x, it.y);
+      }
+      updateControls();
+    }
+  }
+
+  function setPage(next) {
+    var clamped = Math.max(1, Math.min(state.totalPages, next));
+    if (clamped === state.page) return;
+    state.page = clamped;
+    savePage();
+    renderCurrentPage();
+  }
+
+  function bindEventsOnce() {
+    var wrap = el("doc-stage-wrap");
+    if (!wrap || wrap.dataset.bound === "1") return;
+    wrap.dataset.bound = "1";
+
+    wrap.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+      if (!btn) return;
+      if (btn.id === "doc-prev-btn") setPage(state.page - 1);
+      else if (btn.id === "doc-next-btn") setPage(state.page + 1);
+      else if (btn.id === "doc-zoom-out") {
+        state.fitWidth = false;
+        state.zoom = Math.max(0.5, state.zoom - 0.2);
+        renderCurrentPage();
+      } else if (btn.id === "doc-zoom-in") {
+        state.fitWidth = false;
+        state.zoom = Math.min(2.5, state.zoom + 0.2);
+        renderCurrentPage();
+      } else if (btn.id === "doc-zoom-fit") {
+        state.fitWidth = true;
+        renderCurrentPage();
+      }
+    });
+
+    var inp = el("doc-page-input");
+    if (inp) {
+      inp.addEventListener("change", function () {
+        var n = parseInt(inp.value, 10);
+        if (!isNaN(n)) setPage(n);
+      });
+    }
+  }
+
+  window.initRoomDocViewer = async function () {
+    var wrap = el("doc-stage-wrap");
+    if (!wrap) return;
+    bindEventsOnce();
+
+    var roomCode = wrap.getAttribute("data-room-code") || "";
+    var docsRaw = wrap.getAttribute("data-docs") || "[]";
+    var canvas = el("doc-canvas");
+    if (roomCode === state.roomCode && docsRaw === state.docsKey && state.totalPages > 0) {
+      if (canvas && canvas.dataset.rendered !== "1") {
+        canvas.dataset.rendered = "1";
+        updateControls();
+        renderCurrentPage();
+      }
+      return;
+    }
+
+    var docs = [];
+    try { docs = JSON.parse(docsRaw); } catch (e) { docs = []; }
+    state.roomCode = roomCode;
+    state.docsKey = docsRaw;
+    state.docs = docs;
+    state.pdfDoc = null;
+    state.mdPages = [];
+    if (!docs || docs.length === 0) return;
+
+    state.kind = docs[0].kind;
+    var saved = loadSavedPage();
+
+    if (state.kind === "pdf") {
+      if (!window.pdfjsLib) return;
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/static/js/pdf.worker.min.js";
+      var task = window.pdfjsLib.getDocument({ url: "/r/" + roomCode + "/docs/0", withCredentials: true });
+      state.pdfDoc = await task.promise;
+      state.totalPages = state.pdfDoc.numPages || 1;
+    } else if (state.kind === "image") {
+      state.totalPages = docs.length;
+    } else if (state.kind === "markdown") {
+      var resp = await fetch("/r/" + roomCode + "/docs/0", { credentials: "same-origin" });
+      var text = resp.ok ? await resp.text() : "Failed to load Markdown document.";
+      state.mdPages = paginateMarkdown(text);
+      state.totalPages = Math.max(1, state.mdPages.pages.length);
+    }
+
+    state.page = Math.min(state.totalPages, saved);
+    if (canvas) canvas.dataset.rendered = "1";
+    updateControls();
+    renderCurrentPage();
+  };
+
+  document.addEventListener("DOMContentLoaded", function () { window.initRoomDocViewer(); });
+  document.addEventListener("htmx:afterSwap", function () { window.initRoomDocViewer(); });
+  window.addEventListener("resize", function () {
+    if (state.fitWidth && el("doc-canvas")) renderCurrentPage();
+  });
+  document.addEventListener("click", function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest("#theme-toggle") && state.kind === "markdown") {
+      setTimeout(renderCurrentPage, 30);
+    }
+  });
+})();

@@ -4,9 +4,19 @@
     ev.preventDefault();
   });
 
-  // 2. Prevent accidental drag-and-drop extraction of text/media
+  // 2. Prevent accidental drag-and-drop extraction of text/media and selection inside study stage
   document.addEventListener("dragstart", function (ev) {
     ev.preventDefault();
+  });
+  document.addEventListener("selectstart", function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest("#doc-stage-wrap, #screen-video-wrap")) {
+      ev.preventDefault();
+    }
+  });
+  document.addEventListener("copy", function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest("#doc-stage-wrap")) {
+      ev.preventDefault();
+    }
   });
 
   // 3. Block common DevTools / View-Source / Save shortcuts

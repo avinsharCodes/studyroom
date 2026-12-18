@@ -1,9 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -218,5 +220,126 @@ func TestE2E_ImportAITestAndRunInGroupRoom(t *testing.T) {
 	_, revBody := mustPostForm(t, host, tsrv.URL+"/r/"+code+"/reveal", url.Values{})
 	if !strings.Contains(revBody, "1/1") {
 		t.Fatalf("expected 1/1 score in reveal matrix, got:\n%s", revBody)
+	}
+}
+
+func TestE2E_DocUploadPerQuestionRevealPresenceAndAIBadges(t *testing.T) {
+	tsrv, _ := newE2EServer(t)
+	host := newClient(t)
+	guest := newClient(t)
+	stranger := newClient(t)
+
+	// 1. Check UI markers on home, tests library, and AI import pages
+	_, homeBody := mustGet(t, host, tsrv.URL+"/")
+	if !strings.Contains(homeBody, `data-mcq-toggle-for="default_style"`) {
+		t.Fatal("expected conditional MCQ toggle attribute on home page")
+	}
+	if !strings.Contains(homeBody, "Beta") {
+		t.Fatal("expected Beta badge on AI section of home page")
+	}
+	_, testsBody := mustGet(t, host, tsrv.URL+"/tests")
+	if !strings.Contains(testsBody, "Beta") {
+		t.Fatal("expected Beta badge on /tests page")
+	}
+	_, importBody := mustGet(t, host, tsrv.URL+"/tests/import")
+	if !strings.Contains(importBody, "Beta") {
+		t.Fatal("expected Beta badge on /tests/import page")
+	}
+
+	// 2. Host creates room with per_question reveal mode
+	roomResp, _ := mustPostForm(t, host, tsrv.URL+"/rooms", url.Values{
+		"title":          {"Kanji Drill"},
+		"host_name":      {"HostAvi"},
+		"pin":            {"2468"},
+		"auto_admit":     {"1"},
+		"mode":           {"screen"},
+		"question_count": {"2"},
+		"default_style":  {"mcq"},
+		"option_count":   {"4"},
+		"reveal_mode":    {"per_question"},
+	})
+	code := strings.Split(strings.Trim(roomResp.Request.URL.Path, "/"), "/")[1]
+
+	// 3. Guest joins and connects WebSocket -> live connected & Q1 progress
+	mustPostForm(t, guest, tsrv.URL+"/r/"+code+"/join", url.Values{"display_name": {"GuestKen"}, "pin": {"2468"}})
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/ws/rooms/" + code
+	u, _ := url.Parse(tsrv.URL)
+	var cookieHeader string
+	for _, c := range guest.Jar.Cookies(u) {
+		cookieHeader += c.Name + "=" + c.Value + "; "
+	}
+	wsCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(wsCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {cookieHeader}}})
+	if err != nil {
+		t.Fatalf("guest ws dial: %v", err)
+	}
+	defer func() { _ = wsConn.CloseNow() }()
+
+	_, partBody := mustGet(t, host, tsrv.URL+"/r/"+code+"/partials/participants")
+	if !strings.Contains(partBody, "Connected:") || !strings.Contains(partBody, "1 / 2") {
+		t.Fatalf("expected Connected: 1 / 2 in participants bar, got:\n%s", partBody)
+	}
+	if !strings.Contains(partBody, "Answered Q1:") {
+		t.Fatalf("expected Answered Q1: progress in per_question mode, got:\n%s", partBody)
+	}
+
+	// 4. Host uploads study PDF; admitted guest retrieves it, stranger blocked
+	var bodyBuf bytes.Buffer
+	mw := multipart.NewWriter(&bodyBuf)
+	fw, err := mw.CreateFormFile("files", "handout.pdf")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = fw.Write([]byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"))
+	_ = mw.Close()
+
+	upReq, _ := http.NewRequest(http.MethodPost, tsrv.URL+"/r/"+code+"/docs", &bodyBuf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upResp, err := host.Do(upReq)
+	if err != nil {
+		t.Fatalf("doc upload: %v", err)
+	}
+	upBytes, _ := io.ReadAll(upResp.Body)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK || !strings.Contains(string(upBytes), "doc-canvas") {
+		t.Fatalf("expected stage with #doc-canvas after upload, got %d:\n%s", upResp.StatusCode, string(upBytes))
+	}
+
+	guestDocResp, err := guest.Get(tsrv.URL + "/r/" + code + "/docs/0")
+	if err != nil {
+		t.Fatalf("guest doc get: %v", err)
+	}
+	guestDocBytes, _ := io.ReadAll(guestDocResp.Body)
+	_ = guestDocResp.Body.Close()
+	if guestDocResp.StatusCode != http.StatusOK || !bytes.HasPrefix(guestDocBytes, []byte("%PDF-1.4")) {
+		t.Fatalf("expected guest to fetch uploaded PDF, got %d (%q)", guestDocResp.StatusCode, string(guestDocBytes))
+	}
+
+	strangerResp, err := stranger.Get(tsrv.URL + "/r/" + code + "/docs/0")
+	if err != nil {
+		t.Fatalf("stranger doc get: %v", err)
+	}
+	_ = strangerResp.Body.Close()
+	if strangerResp.StatusCode == http.StatusOK {
+		t.Fatal("expected unauthenticated stranger to be blocked from room docs")
+	}
+
+	// 5. Host & guest answer Q1, host reveals Q1 with official key, then advances to Q2
+	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"2"}, "lock": {"1"}})
+	mustPostForm(t, guest, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"3"}, "lock": {"1"}})
+
+	_, revQResp := mustPostForm(t, host, tsrv.URL+"/r/"+code+"/reveal-question", url.Values{"official": {"2"}})
+	if !strings.Contains(revQResp, "HostAvi") || !strings.Contains(revQResp, "GuestKen") || !strings.Contains(revQResp, "Official: 2") || !strings.Contains(revQResp, "cell-correct") || !strings.Contains(revQResp, "cell-wrong") {
+		t.Fatalf("expected per-question reveal table with Official: 2 and graded cells, got:\n%s", revQResp)
+	}
+
+	_, nextQResp := mustPostForm(t, host, tsrv.URL+"/r/"+code+"/next-question", url.Values{})
+	if !strings.Contains(nextQResp, "Q2") {
+		t.Fatalf("expected Q2 after next-question, got:\n%s", nextQResp)
+	}
+	_, partAfter := mustGet(t, host, tsrv.URL+"/r/"+code+"/partials/participants")
+	if !strings.Contains(partAfter, "Answered Q2:") {
+		t.Fatalf("expected Answered Q2: after advancing question, got:\n%s", partAfter)
 	}
 }

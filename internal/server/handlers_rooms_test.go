@@ -1,7 +1,9 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -537,5 +539,170 @@ func TestRoom_DynamicAnswerSheetColsMatchOptionCount(t *testing.T) {
 	body5 := createWithOpts("5")
 	if !strings.Contains(body5, `--opt-cols: 5`) {
 		t.Fatalf("expected --opt-cols: 5 for 5-option room")
+	}
+}
+
+func TestRoomDocs_UploadServeAuthAndTypeValidation(t *testing.T) {
+	srv, _, rs := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Doc Room", "screen", "1234", false)
+
+	// Pending guest joins
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"PendingKen"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	uploadDocs := func(cookies []*http.Cookie, files map[string][]byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		w := multipart.NewWriter(&body)
+		for fname, content := range files {
+			part, _ := w.CreateFormFile("files", fname)
+			_, _ = part.Write(content)
+		}
+		_ = w.Close()
+		req := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs", &body)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		addCookies(req, cookies)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Non-host cannot upload -> 403
+	if rec := uploadDocs(guestCookies, map[string][]byte{"n1.pdf": []byte("%PDF-1.4\n")}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-host doc upload, got %d", rec.Code)
+	}
+	// Fake .pdf (MZ header) -> 400
+	if rec := uploadDocs(hostCookies, map[string][]byte{"bad.pdf": []byte("MZ\x90\x00")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disguised .pdf, got %d", rec.Code)
+	}
+	// SVG disallowed -> 400
+	if rec := uploadDocs(hostCookies, map[string][]byte{"xss.svg": []byte("<svg></svg>")}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for .svg upload, got %d", rec.Code)
+	}
+
+	// Valid PDF upload -> 200
+	if rec := uploadDocs(hostCookies, map[string][]byte{"reading.pdf": []byte("%PDF-1.4\n%test")}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid PDF upload, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Pending guest cannot fetch /r/{code}/docs/0 -> 403
+	docReqPending := httptest.NewRequest(http.MethodGet, "/r/"+code+"/docs/0", nil)
+	addCookies(docReqPending, guestCookies)
+	docRecPending := httptest.NewRecorder()
+	h.ServeHTTP(docRecPending, docReqPending)
+	if docRecPending.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for pending guest fetching room doc, got %d", docRecPending.Code)
+	}
+
+	// Admit guest -> 200 with Cache-Control: no-store
+	plist, _ := rs.ListParticipants(context.Background(), code)
+	for _, p := range plist {
+		if p.DisplayName == "PendingKen" {
+			_ = rs.SetParticipantStatus(context.Background(), code, p.ID, "admitted")
+		}
+	}
+	docReqAdm := httptest.NewRequest(http.MethodGet, "/r/"+code+"/docs/0", nil)
+	addCookies(docReqAdm, guestCookies)
+	docRecAdm := httptest.NewRecorder()
+	h.ServeHTTP(docRecAdm, docReqAdm)
+	if docRecAdm.Code != http.StatusOK || !strings.Contains(docRecAdm.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected 200 with no-store for admitted guest, got %d", docRecAdm.Code)
+	}
+
+	// Valid multi-image & .md uploads also work
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	if rec := uploadDocs(hostCookies, map[string][]byte{"p1.png": png, "p2.png": png}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for multi-image upload, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := uploadDocs(hostCookies, map[string][]byte{"notes.md": []byte("# JLPT N1\n練習問題")}); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for markdown upload, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRoom_PerQuestionRevealAndAnswerKeyFlow(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	form := url.Values{
+		"title":          {"Per-Q Study"},
+		"mode":           {"screen"},
+		"pin":            {"1234"},
+		"host_name":      {"HostAvi"},
+		"question_count": {"2"},
+		"default_style":  {"mcq_numbers"},
+		"option_count":   {"4"},
+		"reveal_mode":    {"per_question"},
+		"auto_admit":     {"1"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/rooms", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	loc := strings.Split(rec.Header().Get("Location"), "?")[0]
+	code := strings.Split(strings.Trim(loc, "/"), "/")[1]
+	hostCookies := rec.Result().Cookies()
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"GuestKen"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	// Both answer Q1
+	h1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"2"}}.Encode()))
+	h1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(h1, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), h1)
+
+	g1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"4"}}.Encode()))
+	g1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(g1, guestCookies)
+	h.ServeHTTP(httptest.NewRecorder(), g1)
+
+	// Host reveals Q1 -> guest sees both answers for Q1
+	revQ1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/reveal-question", strings.NewReader(url.Values{"q_key": {"1"}}.Encode()))
+	revQ1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(revQ1, hostCookies)
+	revRec := httptest.NewRecorder()
+	h.ServeHTTP(revRec, revQ1)
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("reveal-question expected 200, got %d (%s)", revRec.Code, revRec.Body.String())
+	}
+
+	// Host sets official answer for Q1 -> auto-grades Q1
+	keyQ1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/question-key", strings.NewReader(url.Values{"q_key": {"1"}, "official": {"2"}}.Encode()))
+	keyQ1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(keyQ1, hostCookies)
+	keyRec := httptest.NewRecorder()
+	h.ServeHTTP(keyRec, keyQ1)
+	if keyRec.Code != http.StatusOK || !strings.Contains(keyRec.Body.String(), "cell-correct") {
+		t.Fatalf("expected cell-correct after question-key, got %d", keyRec.Code)
+	}
+
+	// Advance to Q2 -> Q2 is active and unrevealed!
+	nxt := httptest.NewRequest(http.MethodPost, "/r/"+code+"/next-question", nil)
+	addCookies(nxt, hostCookies)
+	nxtRec := httptest.NewRecorder()
+	h.ServeHTTP(nxtRec, nxt)
+	if nxtRec.Code != http.StatusOK || !strings.Contains(nxtRec.Body.String(), "Q2") {
+		t.Fatalf("expected Q2 after next-question, got %d", nxtRec.Code)
+	}
+}
+
+func TestRoom_ConnectedCountAndProgressSummary(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Presence Room", "screen", "1234", true)
+
+	pReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/participants", nil)
+	addCookies(pReq, hostCookies)
+	pRec := httptest.NewRecorder()
+	h.ServeHTTP(pRec, pReq)
+	body := pRec.Body.String()
+	if pRec.Code != http.StatusOK || !strings.Contains(body, "Connected:") || !strings.Contains(body, "Submitted:") {
+		t.Fatalf("expected Connected and Submitted summary in participants_bar, got %d:\n%s", pRec.Code, body)
 	}
 }

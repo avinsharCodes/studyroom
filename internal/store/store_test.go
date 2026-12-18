@@ -214,3 +214,105 @@ func TestCreateAndListTests_SeparatesPublicAndUnlisted(t *testing.T) {
 		t.Fatalf("SaveSoloAttempt: %v", err)
 	}
 }
+
+func TestGetVisibleAnswers_PerQuestionRevealHidesUnrevealedQuestions(t *testing.T) {
+	_, rs := openTestDB(t)
+	ctx := context.Background()
+
+	sheet := models.BuildDefaultSheet(1, 2, string(models.StyleMCQNumbers), 4, 0, true, false, nil)
+	sheet.RevealMode = string(models.RevealPerQuestion)
+	room, host, err := rs.CreateRoom(ctx, store.CreateRoomInput{
+		Title:           "Per-Q Room",
+		Mode:            "screen",
+		PIN:             "1234",
+		HostName:        "Host",
+		HostTokenHash:   models.HashSecret("ht"),
+		HostSessionHash: models.HashSecret("hs"),
+		Sheet:           sheet,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	guest, err := rs.CreateOrRefreshParticipant(ctx, room.Code, "Guest", "admitted", models.HashSecret("gs"))
+	if err != nil {
+		t.Fatalf("CreateOrRefreshParticipant: %v", err)
+	}
+
+	_ = rs.UpsertAnswer(ctx, room.Code, room.RoundNumber, host.ID, "1", "2", false, false)
+	_ = rs.UpsertAnswer(ctx, room.Code, room.RoundNumber, guest.ID, "1", "3", false, false)
+	_ = rs.UpsertAnswer(ctx, room.Code, room.RoundNumber, host.ID, "2", "4", false, false)
+	_ = rs.UpsertAnswer(ctx, room.Code, room.RoundNumber, guest.ID, "2", "1", false, false)
+
+	// Reveal Q1 only -> guest sees host's Q1 answer, but NOT host's Q2 answer.
+	if err := rs.RevealQuestion(ctx, room.Code, "1"); err != nil {
+		t.Fatalf("RevealQuestion: %v", err)
+	}
+	updated, err := rs.GetRoom(ctx, room.Code)
+	if err != nil {
+		t.Fatalf("GetRoom: %v", err)
+	}
+	vis, err := rs.GetVisibleAnswersForRound(ctx, room.Code, room.RoundNumber, guest.ID, updated.Phase, updated.Sheet)
+	if err != nil {
+		t.Fatalf("GetVisibleAnswersForRound: %v", err)
+	}
+	sawHostQ1 := false
+	for _, sub := range vis {
+		if sub.ParticipantID == host.ID && sub.QuestionKey == "1" && sub.AnswerValue == "2" {
+			sawHostQ1 = true
+		}
+		if sub.ParticipantID == host.ID && sub.QuestionKey == "2" {
+			t.Fatalf("unrevealed Q2 leaked host answer: %#v", sub)
+		}
+	}
+	if !sawHostQ1 {
+		t.Fatal("expected revealed Q1 host answer to be visible to guest")
+	}
+
+	// Apply single-question answer key -> grades Q1 only.
+	if err := rs.ApplyQuestionAnswerKey(ctx, room.Code, room.RoundNumber, "1", "2"); err != nil {
+		t.Fatalf("ApplyQuestionAnswerKey: %v", err)
+	}
+	// Advance to Q2.
+	if err := rs.AdvanceQuestion(ctx, room.Code); err != nil {
+		t.Fatalf("AdvanceQuestion: %v", err)
+	}
+	afterAdv, _ := rs.GetRoom(ctx, room.Code)
+	if afterAdv.Sheet.ActiveQuestionIndex != 1 {
+		t.Fatalf("expected ActiveQuestionIndex=1, got %d", afterAdv.Sheet.ActiveQuestionIndex)
+	}
+}
+
+func TestSetRoomDocs_PersistsAndClearsCleanly(t *testing.T) {
+	_, rs := openTestDB(t)
+	ctx := context.Background()
+	sheet := models.BuildDefaultSheet(1, 1, string(models.StyleMCQNumbers), 4, 0, true, false, nil)
+	room, _, err := rs.CreateRoom(ctx, store.CreateRoomInput{
+		Title:           "Doc Room",
+		Mode:            "screen",
+		PIN:             "1234",
+		HostName:        "Host",
+		HostTokenHash:   models.HashSecret("ht"),
+		HostSessionHash: models.HashSecret("hs"),
+		Sheet:           sheet,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	docs := []models.RoomDocFile{
+		{StoredName: "abc.pdf", OriginalName: "n1-reading.pdf", Kind: "pdf"},
+	}
+	if err := rs.SetRoomDocs(ctx, room.Code, docs); err != nil {
+		t.Fatalf("SetRoomDocs: %v", err)
+	}
+	got, _ := rs.GetRoom(ctx, room.Code)
+	if len(got.Docs) != 1 || got.Docs[0].StoredName != "abc.pdf" {
+		t.Fatalf("expected persisted docs, got %#v", got.Docs)
+	}
+	if err := rs.SetRoomDocs(ctx, room.Code, nil); err != nil {
+		t.Fatalf("SetRoomDocs clear: %v", err)
+	}
+	cleared, _ := rs.GetRoom(ctx, room.Code)
+	if len(cleared.Docs) != 0 {
+		t.Fatalf("expected cleared docs, got %#v", cleared.Docs)
+	}
+}

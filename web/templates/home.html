@@ -50,7 +50,7 @@
         </div>
 
         <div class="form-grid-2">
-          <div class="field">
+          <div class="field" id="home-opt-count-wrap" data-mcq-toggle-for="default_style">
             <label for="option_count">MCQ Options Count (2–26)</label>
             <input id="option_count" name="option_count" type="number" min="2" max="26" value="4">
           </div>
@@ -69,6 +69,14 @@
             <label for="timer_minutes">Timer (min, 0=none)</label>
             <input id="timer_minutes" name="timer_minutes" type="number" min="0" max="240" value="0">
           </div>
+        </div>
+
+        <div class="field">
+          <label for="reveal_mode">Answer Reveal Timing (Screen Mode)</label>
+          <select id="reveal_mode" name="reveal_mode">
+            <option value="end" selected>Reveal all answers at the end</option>
+            <option value="per_question">Reveal after each question (one-by-one)</option>
+          </select>
         </div>
 
         {{if or .PublicTests .MyTests}}
@@ -115,7 +123,10 @@
     </section>
 
     <section class="panel">
-      <h2 class="panel-title">AI Tests &amp; Exam Simulator</h2>
+      <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.25rem;">
+        <h2 class="panel-title" style="margin:0;">AI Tests &amp; Exam Simulator</h2>
+        <span class="badge badge-warn">Beta · Experimental</span>
+      </div>
       <p class="panel-lead">Generate a practice exam with any AI, validate JSON, attach listening audio, and share a link for solo or group runs.</p>
       <div class="btn-row" style="margin-bottom:1.25rem;">
         <a href="/tests/import" class="btn btn-primary btn-sm">AI Prompt &amp; Import</a>
@@ -138,4 +149,5 @@
     </section>
   </div>
 </div>
+<script src="/static/js/exam.js" defer></script>
 {{end}}

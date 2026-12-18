@@ -55,4 +55,8 @@ func TestOpenAndMigrate_CreatesAllTablesAndEnforcesForeignKeys(t *testing.T) {
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name='is_closed'`).Scan(&isClosed); err != nil || isClosed != 1 {
 		t.Fatalf("expected rooms.is_closed column to exist, got count=%d err=%v", isClosed, err)
 	}
+	var docFiles int
+	if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name='doc_files_json'`).Scan(&docFiles); err != nil || docFiles != 1 {
+		t.Fatalf("expected rooms.doc_files_json column to exist, got count=%d err=%v", docFiles, err)
+	}
 }

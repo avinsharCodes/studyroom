@@ -1,8 +1,11 @@
 {{define "content"}}
 <div class="page-head">
   <div>
-    <h1 style="margin:0;">AI Prompt Builder &amp; Test Importer</h1>
-    <p class="muted" style="margin:0.3rem 0 0;">Generate a ready-to-use prompt for ChatGPT, Claude, or Gemini, then paste the JSON result below to validate, preview, and get a shareable test link.</p>
+    <div style="display:flex; align-items:center; gap:0.6rem; flex-wrap:wrap;">
+      <h1 style="margin:0;">AI Prompt Builder &amp; Test Importer</h1>
+      <span class="badge badge-warn">Beta · Experimental</span>
+    </div>
+    <p class="muted" style="margin:0.3rem 0 0;">Experimental AI workflow: generate a prompt for ChatGPT, Claude, or Gemini, then paste the JSON result below to validate, preview, and get a shareable test link.</p>
   </div>
 </div>
 
@@ -12,7 +15,7 @@
 
 <div class="grid-2">
   <section class="panel">
-    <h2>1. Build AI Prompt</h2>
+    <h2>1. Build AI Prompt <span class="badge badge-warn" style="font-size:0.72rem;">Experimental</span></h2>
     <form hx-post="/tests/prompt" hx-target="#prompt-output" hx-swap="innerHTML">
       <div class="field">
         <label for="topic">Topic / Exam Style</label>
@@ -59,7 +62,7 @@
   </section>
 
   <section class="panel">
-    <h2>2. Paste AI JSON &amp; Import</h2>
+    <h2>2. Paste AI JSON &amp; Import <span class="badge badge-warn" style="font-size:0.72rem;">Experimental</span></h2>
     <form method="post" action="/tests/import">
       <div class="field">
         <label for="json_payload">Test JSON (markdown ```json fences are automatically stripped)</label>

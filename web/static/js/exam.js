@@ -54,8 +54,36 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", function () { bindAudioCaps(document); });
-  document.addEventListener("htmx:afterSwap", function (ev) { bindAudioCaps(ev.detail && ev.detail.target ? ev.detail.target : document); });
+  function bindMCQToggles(scope) {
+    (scope || document).querySelectorAll("[data-mcq-toggle-for]").forEach(function (box) {
+      var targetId = box.getAttribute("data-mcq-toggle-for");
+      var sel = document.getElementById(targetId);
+      if (!sel) return;
+      function sync() {
+        var v = sel.value || "";
+        var isMCQ = v === "mcq_numbers" || v === "mcq_letters";
+        box.style.display = isMCQ ? "" : "none";
+        box.querySelectorAll("input, select").forEach(function (inp) {
+          inp.disabled = !isMCQ;
+        });
+      }
+      if (sel.dataset.mcqBound !== "1") {
+        sel.dataset.mcqBound = "1";
+        sel.addEventListener("change", sync);
+      }
+      sync();
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    bindAudioCaps(document);
+    bindMCQToggles(document);
+  });
+  document.addEventListener("htmx:afterSwap", function (ev) {
+    var tgt = ev.detail && ev.detail.target ? ev.detail.target : document;
+    bindAudioCaps(tgt);
+    bindMCQToggles(document);
+  });
 
   // Solo simulator client-side section navigation, timer, flagging, keyboard shortcuts
   window.initSoloSimulator = function (opts) {

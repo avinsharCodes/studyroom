@@ -99,14 +99,26 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 	}
 
 	var notifyPresenterID string
+	var firstSocketForParticipant bool
 	h.mu.Lock()
 	rs := h.getOrCreateRoomLocked(code)
+	alreadyHere := false
+	for other := range rs.clients {
+		if other.participantID == participantID {
+			alreadyHere = true
+			break
+		}
+	}
+	firstSocketForParticipant = !alreadyHere
 	rs.clients[cl] = struct{}{}
 	if rs.sharingActive && rs.presenterID != "" && rs.presenterID != participantID {
 		notifyPresenterID = rs.presenterID
 	}
 	h.mu.Unlock()
 
+	if firstSocketForParticipant {
+		h.broadcastAll(code, participantID, OutboundMessage{Type: "presence", FromID: participantID})
+	}
 	if notifyPresenterID != "" {
 		h.sendToParticipant(code, notifyPresenterID, OutboundMessage{
 			Type:   "rtc_viewer_joined",
@@ -116,28 +128,30 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 
 	defer func() {
 		var wasPresenter bool
+		var lastSocketForParticipant bool
 		h.mu.Lock()
 		if st, ok := h.rooms[code]; ok {
 			delete(st.clients, cl)
-			if st.sharingActive && st.presenterID == participantID {
-				// If no remaining connection belongs to presenter, stop share cleanly.
-				stillConnected := false
-				for other := range st.clients {
-					if other.participantID == participantID {
-						stillConnected = true
-						break
-					}
+			stillConnected := false
+			for other := range st.clients {
+				if other.participantID == participantID {
+					stillConnected = true
+					break
 				}
-				if !stillConnected {
-					st.sharingActive = false
-					wasPresenter = true
-				}
+			}
+			lastSocketForParticipant = !stillConnected
+			if st.sharingActive && st.presenterID == participantID && !stillConnected {
+				st.sharingActive = false
+				wasPresenter = true
 			}
 		}
 		h.mu.Unlock()
 		cl.shutdown(websocket.StatusNormalClosure, "")
 		if wasPresenter {
 			h.broadcastAll(code, participantID, OutboundMessage{Type: "rtc_share_stop", FromID: participantID})
+		}
+		if lastSocketForParticipant {
+			h.broadcastAll(code, participantID, OutboundMessage{Type: "presence", FromID: participantID})
 		}
 	}()
 
@@ -254,6 +268,19 @@ func (h *Hub) handleClientMessage(ctx context.Context, roomCode, senderID string
 			Payload: in.Payload,
 		})
 	}
+}
+
+func (h *Hub) ConnectedParticipantIDs(roomCode string) map[string]bool {
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	out := make(map[string]bool)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if rs, ok := h.rooms[code]; ok {
+		for cl := range rs.clients {
+			out[cl.participantID] = true
+		}
+	}
+	return out
 }
 
 func (h *Hub) BroadcastSync(roomCode string, targets ...string) {

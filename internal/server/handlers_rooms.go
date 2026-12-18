@@ -1,18 +1,27 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"studyroom/internal/models"
 	"studyroom/internal/store"
 )
+
+const maxRoomDocUploadBytes = 50 << 20 // 50 MB
 
 func (s *Server) registerPageAndRoomRoutes() {
 	s.mux.HandleFunc("GET /", s.handleHome)
@@ -39,6 +48,14 @@ func (s *Server) registerPageAndRoomRoutes() {
 	s.mux.HandleFunc("POST /r/{code}/grade", s.handleToggleCellGrade)
 	s.mux.HandleFunc("POST /r/{code}/next-round", s.handleNextRound)
 	s.mux.HandleFunc("POST /r/{code}/close", s.handleCloseRoom)
+
+	s.mux.HandleFunc("POST /r/{code}/docs", s.handleRoomDocsUpload)
+	s.mux.HandleFunc("POST /r/{code}/docs/clear", s.handleRoomDocsClear)
+	s.mux.HandleFunc("GET /r/{code}/docs/{idx}", s.handleRoomDocServe)
+
+	s.mux.HandleFunc("POST /r/{code}/reveal-question", s.handleRevealQuestion)
+	s.mux.HandleFunc("POST /r/{code}/next-question", s.handleNextQuestion)
+	s.mux.HandleFunc("POST /r/{code}/question-key", s.handleQuestionKey)
 
 	s.mux.HandleFunc("GET /r/{code}/partials/waiting", s.handlePartialWaiting)
 	s.mux.HandleFunc("GET /r/{code}/partials/participants", s.handlePartialParticipants)
@@ -103,6 +120,9 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	lockOnSelect := r.FormValue("lock_on_select") == "1"
 	keyMap := models.ParseQuickAnswerKey(r.FormValue("answer_key"))
 	sheet := models.BuildDefaultSheet(startNum, qCount, defaultStyle, optCount, durMin*60, true, lockOnSelect, keyMap)
+	if r.FormValue("reveal_mode") == models.RevealPerQuestion {
+		sheet.RevealMode = models.RevealPerQuestion
+	}
 
 	hostToken, err := models.RandomToken(16)
 	if err != nil {
@@ -295,6 +315,7 @@ func (s *Server) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/r/"+room.Code, http.StatusSeeOther)
 }
 
+
 func (s *Server) handleRoomWaitingStatus(w http.ResponseWriter, r *http.Request) {
 	room, p, ok := s.requireParticipant(w, r, false)
 	if !ok {
@@ -404,6 +425,11 @@ func (s *Server) handleConfigSheet(w http.ResponseWriter, r *http.Request) {
 	lockOnSelect := r.FormValue("lock_on_select") == "1"
 	keyMap := models.ParseQuickAnswerKey(r.FormValue("answer_key"))
 	sheet := models.BuildDefaultSheet(startNum, qCount, style, optCount, durMin*60, allowEdit, lockOnSelect, keyMap)
+	if r.FormValue("reveal_mode") == models.RevealPerQuestion {
+		sheet.RevealMode = models.RevealPerQuestion
+	} else if r.FormValue("reveal_mode") == "" && room.Sheet.RevealMode == models.RevealPerQuestion {
+		sheet.RevealMode = models.RevealPerQuestion
+	}
 
 	var timerEnds *time.Time
 	if durMin > 0 {
@@ -733,6 +759,11 @@ func (s *Server) handleNextRound(w http.ResponseWriter, r *http.Request) {
 	}
 	durMin, _ := strconv.Atoi(r.FormValue("timer_minutes"))
 	sheet := models.BuildDefaultSheet(startNum, qCount, style, optCount, durMin*60, true, lockOnSelect, nil)
+	if rm := strings.TrimSpace(r.FormValue("reveal_mode")); rm == models.RevealPerQuestion {
+		sheet.RevealMode = models.RevealPerQuestion
+	} else if rm == "" && room.Sheet.RevealMode == models.RevealPerQuestion {
+		sheet.RevealMode = models.RevealPerQuestion
+	}
 
 	if err := s.rooms.StartNextRound(r.Context(), room.Code, "screen", "", sheet, durMin*60); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -764,6 +795,246 @@ func (s *Server) handleCloseRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/r/"+room.Code, http.StatusSeeOther)
+}
+
+func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRoomDocUploadBytes)
+	if err := r.ParseMultipartForm(maxRoomDocUploadBytes); err != nil {
+		http.Error(w, "uploaded study files exceed 50 MB limit or invalid form", http.StatusBadRequest)
+		return
+	}
+	var headers []*multipart.FileHeader
+	if r.MultipartForm != nil {
+		headers = append(headers, r.MultipartForm.File["files"]...)
+		if len(headers) == 0 {
+			headers = append(headers, r.MultipartForm.File["file"]...)
+		}
+	}
+	if len(headers) == 0 {
+		http.Error(w, "no files selected", http.StatusBadRequest)
+		return
+	}
+
+	type pendingFile struct {
+		origName string
+		ext      string
+		kind     string
+		data     []byte
+	}
+	var validated []pendingFile
+	var batchKind string
+	for _, hdr := range headers {
+		f, err := hdr.Open()
+		if err != nil {
+			http.Error(w, "failed reading uploaded file", http.StatusBadRequest)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxRoomDocUploadBytes+1))
+		_ = f.Close()
+		if err != nil || int64(len(raw)) > maxRoomDocUploadBytes || len(raw) == 0 {
+			http.Error(w, "invalid or oversized file", http.StatusBadRequest)
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(hdr.Filename))
+		kind, err := validateRoomDocBytes(ext, raw)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%s: %v", hdr.Filename, err), http.StatusBadRequest)
+			return
+		}
+		if batchKind == "" {
+			batchKind = kind
+		} else if batchKind != kind {
+			http.Error(w, "cannot mix PDF, images, and markdown in a single upload", http.StatusBadRequest)
+			return
+		}
+		validated = append(validated, pendingFile{
+			origName: filepath.Base(hdr.Filename),
+			ext:      ext,
+			kind:     kind,
+			data:     raw,
+		})
+	}
+	if (batchKind == "pdf" || batchKind == "markdown") && len(validated) > 1 {
+		http.Error(w, "upload one PDF or Markdown file at a time (or multiple images)", http.StatusBadRequest)
+		return
+	}
+	if err := os.MkdirAll(s.cfg.UploadDir, 0o755); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var savedDocs []models.RoomDocFile
+	for _, pf := range validated {
+		tok, err := models.RandomToken(12)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		stored := tok + pf.ext
+		if err := os.WriteFile(filepath.Join(s.cfg.UploadDir, stored), pf.data, 0o644); err != nil {
+			http.Error(w, "failed writing uploaded file", http.StatusInternalServerError)
+			return
+		}
+		savedDocs = append(savedDocs, models.RoomDocFile{
+			StoredName:   stored,
+			OriginalName: pf.origName,
+			Kind:         pf.kind,
+		})
+	}
+	for _, old := range room.Docs {
+		if old.StoredName != "" {
+			_ = os.Remove(filepath.Join(s.cfg.UploadDir, filepath.Base(old.StoredName)))
+		}
+	}
+	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, savedDocs); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "stage")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderStagePartial(w, r, updated, host)
+}
+
+func validateRoomDocBytes(ext string, raw []byte) (string, error) {
+	switch ext {
+	case ".pdf":
+		trimmed := bytes.TrimSpace(raw)
+		if !bytes.HasPrefix(trimmed, []byte("%PDF-")) {
+			return "", errors.New("file content is not a valid PDF header")
+		}
+		return "pdf", nil
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		head := raw
+		if len(head) > 512 {
+			head = head[:512]
+		}
+		mime := http.DetectContentType(head)
+		switch mime {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+			return "image", nil
+		default:
+			return "", fmt.Errorf("invalid image content (%s)", mime)
+		}
+	case ".md":
+		if isDangerousFileHeader(raw) || !utf8.Valid(raw) {
+			return "", errors.New("markdown file must be valid UTF-8 text")
+		}
+		return "markdown", nil
+	default:
+		return "", errors.New("unsupported file type; allowed: .pdf, .png, .jpg, .jpeg, .webp, .gif, .md")
+	}
+}
+
+func (s *Server) handleRoomDocsClear(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	for _, old := range room.Docs {
+		if old.StoredName != "" {
+			_ = os.Remove(filepath.Join(s.cfg.UploadDir, filepath.Base(old.StoredName)))
+		}
+	}
+	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "stage")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderStagePartial(w, r, updated, host)
+}
+
+func (s *Server) handleRoomDocServe(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireParticipant(w, r, true)
+	if !ok {
+		return
+	}
+	idx, err := strconv.Atoi(r.PathValue("idx"))
+	if err != nil || idx < 0 || idx >= len(room.Docs) {
+		http.NotFound(w, r)
+		return
+	}
+	doc := room.Docs[idx]
+	name := filepath.Base(doc.StoredName)
+	if name == "." || name == "/" || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Content-Disposition", "inline")
+	if doc.Kind == "markdown" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	http.ServeFile(w, r, filepath.Join(s.cfg.UploadDir, name))
+}
+
+func (s *Server) handleRevealQuestion(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	_ = r.ParseForm()
+	qKey := strings.TrimSpace(r.FormValue("q_key"))
+	if qKey == "" && room.Sheet.ActiveQuestionIndex >= 0 && room.Sheet.ActiveQuestionIndex < len(room.Sheet.Questions) {
+		qKey = room.Sheet.Questions[room.Sheet.ActiveQuestionIndex].Key
+	}
+	if qKey == "" {
+		http.Error(w, "missing q_key", http.StatusBadRequest)
+		return
+	}
+	if official := strings.TrimSpace(r.FormValue("official")); official != "" {
+		_ = s.rooms.ApplyQuestionAnswerKey(r.Context(), room.Code, room.RoundNumber, qKey, official)
+	}
+	if err := s.rooms.RevealQuestion(r.Context(), room.Code, qKey); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet", "participants")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
+}
+
+func (s *Server) handleNextQuestion(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := s.rooms.AdvanceQuestion(r.Context(), room.Code); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet", "participants")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
+}
+
+func (s *Server) handleQuestionKey(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	qKey := strings.TrimSpace(r.FormValue("q_key"))
+	official := strings.TrimSpace(r.FormValue("official"))
+	if qKey == "" {
+		http.Error(w, "missing q_key", http.StatusBadRequest)
+		return
+	}
+	if err := s.rooms.ApplyQuestionAnswerKey(r.Context(), room.Code, room.RoundNumber, qKey, official); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
 }
 
 func (s *Server) handlePartialWaiting(w http.ResponseWriter, r *http.Request) {
@@ -909,7 +1180,7 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 		}
 	}
 
-	subs, err := s.rooms.GetVisibleAnswers(ctx, room.Code, room.RoundNumber, viewer.ID, room.Phase)
+	subs, err := s.rooms.GetVisibleAnswersForRound(ctx, room.Code, room.RoundNumber, viewer.ID, room.Phase, room.Sheet)
 	if err != nil {
 		return nil, err
 	}
@@ -958,19 +1229,88 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 	}
 
 	sheetOptCols := computeSheetOptCols(room, visibleSections)
+	docsBytes, _ := json.Marshal(room.Docs)
+
+	connectedMap := s.hub.ConnectedParticipantIDs(room.Code)
+	connectedCount, submittedCount := computePresenceProgress(admitted, connectedMap, statuses)
+	allSubmitted := len(admitted) > 0 && submittedCount == len(admitted)
+
+	isPerQ := room.Mode == "screen" && room.Sheet.RevealMode == models.RevealPerQuestion && room.Phase != "revealed"
+	var activeQ *models.SheetQuestion
+	var activeQRevealed, hasNextQ, allAnsweredActiveQ bool
+	var activeQAnsweredMap map[string]bool
+	var activeQAnsweredCount int
+	var perQActiveRow *RevealRow
+	var perQRevealedRows []RevealRow
+	var perQScores []RevealScore
+
+	var activeQLabel string
+	if isPerQ && len(room.Sheet.Questions) > 0 {
+		idx := room.Sheet.ActiveQuestionIndex
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(room.Sheet.Questions) {
+			idx = len(room.Sheet.Questions) - 1
+		}
+		qCopy := room.Sheet.Questions[idx]
+		activeQ = &qCopy
+		activeQLabel = qCopy.Label
+		activeQRevealed = room.Sheet.RevealedQuestions != nil && room.Sheet.RevealedQuestions[qCopy.Key]
+		hasNextQ = idx+1 < len(room.Sheet.Questions)
+		activeQAnsweredMap, _ = s.rooms.GetQuestionAnsweredMap(ctx, room.Code, room.RoundNumber, qCopy.Key)
+		for _, p := range admitted {
+			if activeQAnsweredMap[p.ID] {
+				activeQAnsweredCount++
+			}
+		}
+		allAnsweredActiveQ = len(admitted) > 0 && activeQAnsweredCount == len(admitted)
+
+		allRows, sc := buildRevealMatrix(room, admitted, subs, nil)
+		perQScores = sc
+		for _, row := range allRows {
+			if room.Sheet.RevealedQuestions != nil && room.Sheet.RevealedQuestions[row.QuestionKey] {
+				if row.QuestionKey == qCopy.Key {
+					rCopy := row
+					perQActiveRow = &rCopy
+				} else {
+					perQRevealedRows = append(perQRevealedRows, row)
+				}
+			}
+		}
+	}
 
 	return map[string]any{
-		"Title":           room.Title,
-		"ActiveNav":       "home",
-		"FullWidth":       true,
-		"Room":            room,
-		"Viewer":          viewer,
-		"IsHost":          viewer.Role == "host",
-		"IsPresenter":     viewer.ID == room.PresenterParticipantID,
-		"LockOnSelect":    lockOnSelect,
-		"SheetOptCols":    sheetOptCols,
-		"SheetIsRevealed": room.Phase == "revealed",
-		"Admitted":        admitted,
+		"Title":                room.Title,
+		"ActiveNav":            "home",
+		"FullWidth":            true,
+		"Room":                 room,
+		"Viewer":               viewer,
+		"IsHost":               viewer.Role == "host",
+		"IsPresenter":          viewer.ID == room.PresenterParticipantID,
+		"LockOnSelect":         lockOnSelect,
+		"SheetOptCols":         sheetOptCols,
+		"SheetIsRevealed":      room.Phase == "revealed",
+		"DocsJSON":             string(docsBytes),
+		"HasDocs":              len(room.Docs) > 0,
+		"ConnectedMap":         connectedMap,
+		"ConnectedCount":       connectedCount,
+		"SubmittedCount":       submittedCount,
+		"AllSubmitted":         allSubmitted,
+		"IsPerQuestion":        isPerQ,
+		"ActiveQLabel":         activeQLabel,
+		"ActiveQuestion":       activeQ,
+		"ActiveQuestionNum":    room.Sheet.ActiveQuestionIndex + 1,
+		"TotalQuestions":       len(room.Sheet.Questions),
+		"ActiveQRevealed":      activeQRevealed,
+		"HasNextQuestion":      hasNextQ,
+		"ActiveQAnsweredMap":   activeQAnsweredMap,
+		"ActiveQAnsweredCount": activeQAnsweredCount,
+		"AllAnsweredActiveQ":   allAnsweredActiveQ,
+		"PerQActiveRow":        perQActiveRow,
+		"PerQRevealedRows":     perQRevealedRows,
+		"PerQScores":           perQScores,
+		"Admitted":             admitted,
 		"Pending":         pending,
 		"Statuses":        statuses,
 		"MyAnswers":       myAnswers,
@@ -1121,6 +1461,19 @@ func (s *Server) renderWaitingPartial(w http.ResponseWriter, ctx context.Context
 	})
 }
 
+func computePresenceProgress(admitted []store.ParticipantRecord, connected map[string]bool, statuses map[string]store.SubmissionStatus) (int, int) {
+	connCnt, subCnt := 0, 0
+	for _, p := range admitted {
+		if connected[p.ID] {
+			connCnt++
+		}
+		if statuses[p.ID].IsLocked {
+			subCnt++
+		}
+	}
+	return connCnt, subCnt
+}
+
 func (s *Server) renderParticipantsPartial(w http.ResponseWriter, ctx context.Context, room store.RoomRecord, viewer store.ParticipantRecord) {
 	plist, _ := s.rooms.ListParticipants(ctx, room.Code)
 	statuses, _ := s.rooms.GetSubmissionStatuses(ctx, room.Code, room.RoundNumber)
@@ -1130,11 +1483,41 @@ func (s *Server) renderParticipantsPartial(w http.ResponseWriter, ctx context.Co
 			admitted = append(admitted, p)
 		}
 	}
+	connectedMap := s.hub.ConnectedParticipantIDs(room.Code)
+	connectedCount, submittedCount := computePresenceProgress(admitted, connectedMap, statuses)
+	allSubmitted := len(admitted) > 0 && submittedCount == len(admitted)
+
+	isPerQ := room.Mode == "screen" && room.Sheet.RevealMode == models.RevealPerQuestion && room.Phase != "revealed"
+	var activeQAnsweredMap map[string]bool
+	var activeQAnsweredCount int
+	var allAnsweredActiveQ bool
+	var activeQLabel string
+	if isPerQ && room.Sheet.ActiveQuestionIndex >= 0 && room.Sheet.ActiveQuestionIndex < len(room.Sheet.Questions) {
+		q := room.Sheet.Questions[room.Sheet.ActiveQuestionIndex]
+		activeQLabel = q.Label
+		activeQAnsweredMap, _ = s.rooms.GetQuestionAnsweredMap(ctx, room.Code, room.RoundNumber, q.Key)
+		for _, p := range admitted {
+			if activeQAnsweredMap[p.ID] {
+				activeQAnsweredCount++
+			}
+		}
+		allAnsweredActiveQ = len(admitted) > 0 && activeQAnsweredCount == len(admitted)
+	}
+
 	s.renderPartial(w, http.StatusOK, "participants_bar.html", map[string]any{
-		"Room":     room,
-		"Admitted": admitted,
-		"Statuses": statuses,
-		"IsHost":   viewer.Role == "host",
+		"Room":                 room,
+		"Admitted":             admitted,
+		"Statuses":             statuses,
+		"ConnectedMap":         connectedMap,
+		"ConnectedCount":       connectedCount,
+		"SubmittedCount":       submittedCount,
+		"AllSubmitted":         allSubmitted,
+		"IsPerQuestion":        isPerQ,
+		"ActiveQLabel":         activeQLabel,
+		"ActiveQAnsweredMap":   activeQAnsweredMap,
+		"ActiveQAnsweredCount": activeQAnsweredCount,
+		"AllAnsweredActiveQ":   allAnsweredActiveQ,
+		"IsHost":               viewer.Role == "host",
 	})
 }
 

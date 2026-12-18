@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     active_test_id TEXT REFERENCES tests(id) ON DELETE SET NULL,
     active_section_index INTEGER NOT NULL DEFAULT 0,
     sheet_config_json TEXT NOT NULL,
+    doc_files_json TEXT NOT NULL DEFAULT '[]',
     timer_ends_at DATETIME,
     is_closed INTEGER NOT NULL DEFAULT 0,
     closed_at DATETIME,
@@ -93,6 +94,7 @@ func Migrate(conn *sql.DB) error {
 	}{
 		{name: "is_closed", def: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "closed_at", def: "DATETIME"},
+		{name: "doc_files_json", def: "TEXT NOT NULL DEFAULT '[]'"},
 	} {
 		var cnt int
 		if err := conn.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rooms') WHERE name = ?`, col.name).Scan(&cnt); err != nil {

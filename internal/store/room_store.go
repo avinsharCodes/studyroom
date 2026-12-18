@@ -37,6 +37,7 @@ type RoomRecord struct {
 	ActiveTestID           string
 	ActiveSectionIndex     int
 	Sheet                  models.SheetConfig
+	Docs                   []models.RoomDocFile
 	TimerEndsAt            *time.Time
 	RoundNumber            int
 	IsClosed               bool
@@ -185,14 +186,14 @@ func (s *RoomStore) GetRoom(ctx context.Context, code string) (RoomRecord, error
 	var r RoomRecord
 	var autoInt, closedInt int
 	var activeTest sql.NullString
-	var sheetJSON string
+	var sheetJSON, docsJSON string
 	var timer, closedAt sql.NullTime
 	err := s.db.QueryRowContext(
 		ctx,
-		`SELECT code, title, mode, phase, pin_hash, host_token_hash, auto_admit, presenter_participant_id, active_test_id, active_section_index, sheet_config_json, timer_ends_at, is_closed, closed_at, round_number, created_at
+		`SELECT code, title, mode, phase, pin_hash, host_token_hash, auto_admit, presenter_participant_id, active_test_id, active_section_index, sheet_config_json, doc_files_json, timer_ends_at, is_closed, closed_at, round_number, created_at
 		 FROM rooms WHERE code = ?`,
 		strings.ToUpper(strings.TrimSpace(code)),
-	).Scan(&r.Code, &r.Title, &r.Mode, &r.Phase, &r.PINHash, &r.HostTokenHash, &autoInt, &r.PresenterParticipantID, &activeTest, &r.ActiveSectionIndex, &sheetJSON, &timer, &closedInt, &closedAt, &r.RoundNumber, &r.CreatedAt)
+	).Scan(&r.Code, &r.Title, &r.Mode, &r.Phase, &r.PINHash, &r.HostTokenHash, &autoInt, &r.PresenterParticipantID, &activeTest, &r.ActiveSectionIndex, &sheetJSON, &docsJSON, &timer, &closedInt, &closedAt, &r.RoundNumber, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoomRecord{}, ErrNotFound
 	}
@@ -215,7 +216,22 @@ func (s *RoomStore) GetRoom(ctx context.Context, code string) (RoomRecord, error
 	if sheetJSON != "" {
 		_ = json.Unmarshal([]byte(sheetJSON), &r.Sheet)
 	}
+	if docsJSON != "" {
+		_ = json.Unmarshal([]byte(docsJSON), &r.Docs)
+	}
 	return r, nil
+}
+
+func (s *RoomStore) SetRoomDocs(ctx context.Context, roomCode string, docs []models.RoomDocFile) error {
+	if docs == nil {
+		docs = []models.RoomDocFile{}
+	}
+	raw, err := json.Marshal(docs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE rooms SET doc_files_json = ? WHERE code = ?`, string(raw), strings.ToUpper(strings.TrimSpace(roomCode)))
+	return err
 }
 
 func (s *RoomStore) CloseRoom(ctx context.Context, roomCode string) error {
@@ -469,29 +485,224 @@ func (s *RoomStore) MarkParticipantSubmitted(ctx context.Context, roomCode strin
 
 // GetVisibleAnswers enforces blind privacy: before phase == "revealed", ONLY viewerID's own rows are returned.
 func (s *RoomStore) GetVisibleAnswers(ctx context.Context, roomCode string, round int, viewerID, phase string) ([]SubmissionRecord, error) {
+	return s.GetVisibleAnswersForRound(ctx, roomCode, round, viewerID, phase, models.SheetConfig{})
+}
+
+// GetVisibleAnswersForRound enforces blind privacy for both end-of-test reveal and per-question reveal.
+func (s *RoomStore) GetVisibleAnswersForRound(ctx context.Context, roomCode string, round int, viewerID, phase string, sheet models.SheetConfig) ([]SubmissionRecord, error) {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	var rows *sql.Rows
-	var err error
 	if phase == "revealed" {
-		rows, err = s.db.QueryContext(
+		rows, err := s.db.QueryContext(
 			ctx,
 			`SELECT id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, is_correct, updated_at
 			 FROM room_submissions WHERE room_code = ? AND round_number = ?`,
 			code, round,
 		)
-	} else {
-		rows, err = s.db.QueryContext(
-			ctx,
-			`SELECT id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, is_correct, updated_at
-			 FROM room_submissions WHERE room_code = ? AND round_number = ? AND participant_id = ?`,
-			code, round, viewerID,
-		)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanSubmissions(rows)
 	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, is_correct, updated_at
+		 FROM room_submissions WHERE room_code = ? AND round_number = ?`,
+		code, round,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanSubmissions(rows)
+	all, err := scanSubmissions(rows)
+	if err != nil {
+		return nil, err
+	}
+	perQ := sheet.RevealMode == models.RevealPerQuestion
+	out := make([]SubmissionRecord, 0, len(all))
+	for _, sub := range all {
+		if sub.ParticipantID == viewerID || (perQ && sheet.RevealedQuestions != nil && sheet.RevealedQuestions[sub.QuestionKey]) {
+			out = append(out, sub)
+		}
+	}
+	return out, nil
+}
+
+func (s *RoomStore) RevealQuestion(ctx context.Context, roomCode string, qKey string) error {
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var sheetJSON string
+	var round int
+	if err := tx.QueryRowContext(ctx, `SELECT round_number, sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&round, &sheetJSON); err != nil {
+		return err
+	}
+	var sheet models.SheetConfig
+	if err := json.Unmarshal([]byte(sheetJSON), &sheet); err != nil {
+		return err
+	}
+	if sheet.RevealedQuestions == nil {
+		sheet.RevealedQuestions = make(map[string]bool)
+	}
+	sheet.RevealedQuestions[qKey] = true
+	updatedJSON, err := json.Marshal(sheet)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+		return err
+	}
+	if strings.TrimSpace(sheet.AnswerKey[qKey]) != "" {
+		if err := gradeSingleQuestionTx(ctx, tx, code, round, sheet, qKey); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *RoomStore) AdvanceQuestion(ctx context.Context, roomCode string) error {
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var sheetJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
+		return err
+	}
+	var sheet models.SheetConfig
+	if err := json.Unmarshal([]byte(sheetJSON), &sheet); err != nil {
+		return err
+	}
+	if sheet.ActiveQuestionIndex+1 < len(sheet.Questions) {
+		sheet.ActiveQuestionIndex++
+	}
+	updatedJSON, err := json.Marshal(sheet)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *RoomStore) ApplyQuestionAnswerKey(ctx context.Context, roomCode string, round int, qKey, official string) error {
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var sheetJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
+		return err
+	}
+	var sheet models.SheetConfig
+	if err := json.Unmarshal([]byte(sheetJSON), &sheet); err != nil {
+		return err
+	}
+	if sheet.AnswerKey == nil {
+		sheet.AnswerKey = make(map[string]string)
+	}
+	trimmed := strings.TrimSpace(official)
+	if trimmed == "" {
+		delete(sheet.AnswerKey, qKey)
+	} else {
+		sheet.AnswerKey[qKey] = trimmed
+	}
+	updatedJSON, err := json.Marshal(sheet)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+		return err
+	}
+	if err := gradeSingleQuestionTx(ctx, tx, code, round, sheet, qKey); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *RoomStore) GetQuestionAnsweredMap(ctx context.Context, roomCode string, round int, qKey string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT participant_id FROM room_submissions WHERE room_code = ? AND round_number = ? AND question_key = ? AND TRIM(answer_value) != ''`,
+		strings.ToUpper(strings.TrimSpace(roomCode)), round, qKey,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var pid string
+		if err := rows.Scan(&pid); err != nil {
+			return nil, err
+		}
+		out[pid] = true
+	}
+	return out, rows.Err()
+}
+
+func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, sheet models.SheetConfig, qKey string) error {
+	var sq models.SheetQuestion
+	found := false
+	for _, q := range sheet.Questions {
+		if q.Key == qKey {
+			sq = q
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	official := strings.TrimSpace(sheet.AnswerKey[qKey])
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT id, answer_value FROM room_submissions WHERE room_code = ? AND round_number = ? AND question_key = ?`,
+		roomCode, round, qKey,
+	)
+	if err != nil {
+		return err
+	}
+	type item struct{ id, val string }
+	var items []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.id, &it.val); err != nil {
+			rows.Close()
+			return err
+		}
+		items = append(items, it)
+	}
+	rows.Close()
+	for _, it := range items {
+		var gradeVal any = nil
+		if official != "" {
+			hasKey, correct := models.GradeSheetSubmission(sq, official, it.val)
+			if hasKey {
+				if correct {
+					gradeVal = 1
+				} else {
+					gradeVal = 0
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE room_submissions SET is_correct = ? WHERE id = ?`, gradeVal, it.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *RoomStore) GetSubmissionStatuses(ctx context.Context, roomCode string, round int) (map[string]SubmissionStatus, error) {

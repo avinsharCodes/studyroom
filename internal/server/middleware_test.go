@@ -97,12 +97,17 @@ func TestServer_ServesEmbeddedStaticAndSecurityHeaders(t *testing.T) {
 	if rec.Header().Get("Content-Security-Policy") == "" {
 		t.Fatal("expected Content-Security-Policy header on responses")
 	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "worker-src") {
+		t.Fatal("expected Content-Security-Policy to include worker-src for PDF.js worker")
+	}
 
-	hardReq := httptest.NewRequest(http.MethodGet, "/static/js/hardening.js", nil)
-	hardRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(hardRec, hardReq)
-	if hardRec.Code != http.StatusOK || !strings.Contains(hardRec.Body.String(), "contextmenu") {
-		t.Fatalf("expected hardening.js with contextmenu protection, got code=%d", hardRec.Code)
+	for _, asset := range []string{"/static/js/hardening.js", "/static/js/pdf.min.js", "/static/js/pdf.worker.min.js", "/static/js/doc_viewer.js"} {
+		aReq := httptest.NewRequest(http.MethodGet, asset, nil)
+		aRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(aRec, aReq)
+		if aRec.Code != http.StatusOK || aRec.Body.Len() < 200 {
+			t.Fatalf("expected %s to serve 200, got code=%d len=%d", asset, aRec.Code, aRec.Body.Len())
+		}
 	}
 
 	htmxReq := httptest.NewRequest(http.MethodGet, "/static/js/htmx.min.js", nil)
