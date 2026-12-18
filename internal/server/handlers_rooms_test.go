@@ -7,13 +7,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"studyroom/internal/config"
+	"studyroom/internal/db"
 	"studyroom/internal/models"
+	"studyroom/internal/realtime"
+	"studyroom/internal/server"
+	"studyroom/internal/store"
 )
 
 func createRoomViaHTTP(t *testing.T, srv http.Handler, title, mode, pin string, autoAdmit bool) (roomCode string, hostCookies []*http.Cookie) {
@@ -380,7 +387,8 @@ func TestSetPresenter_ReturnsParticipantsBarWithShareControls(t *testing.T) {
 	}
 }
 
-func TestRoomTestMode_AllowSectionJumpUsesCombinedTimerAndOOBTimer(t *testing.T) {
+// TestAllowJumpTimer checks manual Start Timer behavior (never auto-started on launch).
+func TestAllowJumpTimer(t *testing.T) {
 	srv, ts, rs := newTestAppServer(t)
 	h := srv.Handler()
 
@@ -399,7 +407,6 @@ func TestRoomTestMode_AllowSectionJumpUsesCombinedTimerAndOOBTimer(t *testing.T)
 	}
 	code, hostCookies := createRoomViaHTTP(t, h, "Jump Room", "test", "2222", true)
 
-	before := time.Now().UTC()
 	startReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/start-test", strings.NewReader(url.Values{"test_id": {trec.ID}}.Encode()))
 	startReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	addCookies(startReq, hostCookies)
@@ -409,12 +416,30 @@ func TestRoomTestMode_AllowSectionJumpUsesCombinedTimerAndOOBTimer(t *testing.T)
 		t.Fatalf("start-test failed: %d", startRec.Code)
 	}
 
+	// Launching a test must not auto-start the timer; pending duration is staged instead.
 	room, _ := rs.GetRoom(context.Background(), code)
-	if room.TimerEndsAt == nil || room.TimerEndsAt.Sub(before) < 140*time.Second {
-		t.Fatalf("expected combined timer (~150s), got %v", room.TimerEndsAt)
+	if room.TimerEndsAt != nil {
+		t.Fatalf("expected timer not auto-started, got %v", room.TimerEndsAt)
 	}
-	if !strings.Contains(startRec.Body.String(), `id="room-timer"`) || !strings.Contains(startRec.Body.String(), `hx-swap-oob="true"`) {
-		t.Fatal("expected OOB #room-timer update in stage partial")
+	if !strings.Contains(startRec.Body.String(), `data-pending-sec="150"`) || !strings.Contains(startRec.Body.String(), "Start Timer") {
+		t.Fatalf("expected staged 150s timer and Start Timer button, got:\n%s", startRec.Body.String())
+	}
+
+	// Host starts timer manually inside the room -> sets combined ~150s deadline.
+	before := time.Now().UTC()
+	goReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/timer/start", nil)
+	addCookies(goReq, hostCookies)
+	goRec := httptest.NewRecorder()
+	h.ServeHTTP(goRec, goReq)
+	if goRec.Code != http.StatusOK {
+		t.Fatalf("timer/start failed: %d (%s)", goRec.Code, goRec.Body.String())
+	}
+	updated, _ := rs.GetRoom(context.Background(), code)
+	if updated.TimerEndsAt == nil || updated.TimerEndsAt.Sub(before) < 140*time.Second {
+		t.Fatalf("expected combined timer (~150s) after Start Timer, got %v", updated.TimerEndsAt)
+	}
+	if !strings.Contains(goRec.Body.String(), "Stop Timer") || !strings.Contains(goRec.Body.String(), `id="room-timer"`) {
+		t.Fatal("expected OOB #room-timer and Stop Timer button")
 	}
 }
 
@@ -503,6 +528,18 @@ func TestRoom_CloseRoomBlocksFurtherJoinsAndAnswers(t *testing.T) {
 	if ansRec.Code != http.StatusGone {
 		t.Fatalf("expected 410 Gone answering in closed room, got %d", ansRec.Code)
 	}
+
+	// Re-entering previous closed room URL via GET must return 410 Gone and clear cookies.
+	getReq := httptest.NewRequest(http.MethodGet, "/r/"+code, nil)
+	addCookies(getReq, hostCookies)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone re-entering closed room, got %d", getRec.Code)
+	}
+	if !strings.Contains(getRec.Body.String(), "cannot be re-entered") {
+		t.Fatalf("expected closed message prohibiting re-entry")
+	}
 }
 
 func TestRoom_DynamicAnswerSheetColsMatchOptionCount(t *testing.T) {
@@ -542,7 +579,8 @@ func TestRoom_DynamicAnswerSheetColsMatchOptionCount(t *testing.T) {
 	}
 }
 
-func TestRoomDocs_UploadServeAuthAndTypeValidation(t *testing.T) {
+// TestDocUploadAuth checks upload permissions, MIME sniffing, and participant-only serving.
+func TestDocUploadAuth(t *testing.T) {
 	srv, _, rs := newTestAppServer(t)
 	h := srv.Handler()
 	code, hostCookies := createRoomViaHTTP(t, h, "Doc Room", "screen", "1234", false)
@@ -622,7 +660,8 @@ func TestRoomDocs_UploadServeAuthAndTypeValidation(t *testing.T) {
 	}
 }
 
-func TestRoom_PerQuestionRevealAndAnswerKeyFlow(t *testing.T) {
+// TestPerQReveal verifies per-question reveal, quick grading, and Next Question progression.
+func TestPerQReveal(t *testing.T) {
 	srv, _, _ := newTestAppServer(t)
 	h := srv.Handler()
 
@@ -692,7 +731,8 @@ func TestRoom_PerQuestionRevealAndAnswerKeyFlow(t *testing.T) {
 	}
 }
 
-func TestRoom_ConnectedCountAndProgressSummary(t *testing.T) {
+// TestPresenceBar checks Connected and Submitted counters in the participants strip.
+func TestPresenceBar(t *testing.T) {
 	srv, _, _ := newTestAppServer(t)
 	h := srv.Handler()
 	code, hostCookies := createRoomViaHTTP(t, h, "Presence Room", "screen", "1234", true)
@@ -707,7 +747,8 @@ func TestRoom_ConnectedCountAndProgressSummary(t *testing.T) {
 	}
 }
 
-func TestRevealMatrix_ApplyAndGradeAndPerUserMetrics(t *testing.T) {
+// TestApplyKeyMetrics checks sequential Apply & Grade and per-user result counts including the host.
+func TestApplyKeyMetrics(t *testing.T) {
 	srv, _, _ := newTestAppServer(t)
 	h := srv.Handler()
 
@@ -786,5 +827,144 @@ func TestRevealMatrix_ApplyAndGradeAndPerUserMetrics(t *testing.T) {
 		if !strings.Contains(akBody, want) {
 			t.Fatalf("expected %q in reveal matrix after Apply & Grade, got:\n%s", want, akBody)
 		}
+	}
+}
+
+// TestDocAutoClean verifies temporary uploads are removed when a room ends or after DocTTL expires.
+func TestDocAutoClean(t *testing.T) {
+	tmp := t.TempDir()
+	conn, err := db.Open(filepath.Join(tmp, "clean.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	upDir := filepath.Join(tmp, "uploads")
+	cfg := config.Config{
+		Addr:      ":0",
+		DBPath:    filepath.Join(tmp, "clean.db"),
+		UploadDir: upDir,
+		DocTTL:    1 * time.Second,
+	}
+	ts := store.NewTestStore(conn)
+	rs := store.NewRoomStore(conn)
+	hub := realtime.NewHub(rs, ts)
+	srv, err := server.New(cfg, ts, rs, hub)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	h := srv.Handler()
+
+	// Helper to upload one tiny PDF to a room.
+	postPDF := func(code string, cookies []*http.Cookie) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		part, _ := w.CreateFormFile("files", "tmp.pdf")
+		_, _ = part.Write([]byte("%PDF-1.4\n%tmp"))
+		_ = w.Close()
+		req := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs", &buf)
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		addCookies(req, cookies)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload failed: %d (%s)", rec.Code, rec.Body.String())
+		}
+	}
+
+	// 1. Closing a room removes its uploaded file immediately.
+	c1, cookies1 := createRoomViaHTTP(t, h, "Close Clean", "screen", "1234", true)
+	postPDF(c1, cookies1)
+	r1, _ := rs.GetRoom(context.Background(), c1)
+	if len(r1.Docs) != 1 {
+		t.Fatalf("expected 1 doc before close, got %d", len(r1.Docs))
+	}
+	file1 := filepath.Join(upDir, "room_docs", r1.Docs[0].StoredName)
+	if _, err := os.Stat(file1); err != nil {
+		t.Fatalf("expected file on disk before close: %v", err)
+	}
+	closeReq := httptest.NewRequest(http.MethodPost, "/r/"+c1+"/close", nil)
+	addCookies(closeReq, cookies1)
+	h.ServeHTTP(httptest.NewRecorder(), closeReq)
+	if _, err := os.Stat(file1); !os.IsNotExist(err) {
+		t.Fatalf("expected file removed after close, stat err=%v", err)
+	}
+	r1After, _ := rs.GetRoom(context.Background(), c1)
+	if len(r1After.Docs) != 0 {
+		t.Fatalf("expected room docs cleared after close, got %#v", r1After.Docs)
+	}
+
+	// 2. CleanDocs deletes files past DocTTL even if room is still open.
+	c2, cookies2 := createRoomViaHTTP(t, h, "TTL Clean", "screen", "1234", true)
+	postPDF(c2, cookies2)
+	r2, _ := rs.GetRoom(context.Background(), c2)
+	file2 := filepath.Join(upDir, "room_docs", r2.Docs[0].StoredName)
+	// Wait past 1s TTL (UploadedAt uses whole seconds).
+	time.Sleep(2100 * time.Millisecond)
+	if n := srv.CleanDocs(context.Background()); n != 1 {
+		t.Fatalf("expected CleanDocs to clean 1 expired room, cleaned %d", n)
+	}
+	if _, err := os.Stat(file2); !os.IsNotExist(err) {
+		t.Fatalf("expected expired file deleted by CleanDocs, stat err=%v", err)
+	}
+	r2After, _ := rs.GetRoom(context.Background(), c2)
+	if len(r2After.Docs) != 0 {
+		t.Fatalf("expected expired docs cleared from DB, got %#v", r2After.Docs)
+	}
+}
+
+// TestEmptyRoomAutoClose verifies rooms with zero connected users auto-close past EmptyTTL.
+func TestEmptyRoomAutoClose(t *testing.T) {
+	tmp := t.TempDir()
+	conn, err := db.Open(filepath.Join(tmp, "empty.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	cfg := config.Config{
+		Addr:      ":0",
+		DBPath:    filepath.Join(tmp, "empty.db"),
+		UploadDir: filepath.Join(tmp, "uploads"),
+		EmptyTTL:  40 * time.Millisecond,
+	}
+	ts := store.NewTestStore(conn)
+	rs := store.NewRoomStore(conn)
+	hub := realtime.NewHub(rs, ts)
+	srv, err := server.New(cfg, ts, rs, hub)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	tsrv := httptest.NewServer(srv.Handler())
+	defer tsrv.Close()
+
+	// Create two rooms: R1 stays empty; R2 has an online WebSocket member.
+	code1, _ := createRoomViaHTTP(t, srv.Handler(), "Idle Room", "screen", "1234", true)
+	code2, host2 := createRoomViaHTTP(t, srv.Handler(), "Busy Room", "screen", "1234", true)
+
+	wsURL := "ws" + strings.TrimPrefix(tsrv.URL, "http") + "/ws/rooms/" + code2
+	var ckHdr string
+	for _, c := range host2 {
+		ckHdr += c.Name + "=" + c.Value + "; "
+	}
+	wsCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsConn, _, err := websocket.Dial(wsCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {ckHdr}}})
+	if err != nil {
+		t.Fatalf("dial ws for Busy Room: %v", err)
+	}
+	defer func() { _ = wsConn.CloseNow() }()
+
+	time.Sleep(80 * time.Millisecond)
+	if closed := srv.CleanEmptyRooms(context.Background()); closed != 1 {
+		t.Fatalf("expected 1 empty room auto-closed, got %d", closed)
+	}
+	r1, _ := rs.GetRoom(context.Background(), code1)
+	r2, _ := rs.GetRoom(context.Background(), code2)
+	if !r1.IsClosed {
+		t.Fatal("expected idle room with zero members to be closed")
+	}
+	if r2.IsClosed {
+		t.Fatal("expected room with online member to remain open")
 	}
 }

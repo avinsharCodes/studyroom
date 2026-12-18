@@ -1,0 +1,23 @@
+{{define "timer_controls.html"}}
+<span id="room-timer"{{if .IsPartial}} hx-swap-oob="true"{{end}} class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" data-pending-sec="{{.PendingTimerSec}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">{{if gt .TimerEndsMS 0}}00:00{{else if gt .PendingTimerSec 0}}Ready{{else}}No Timer{{end}}</span>
+{{if not .HideTimerControls}}
+<span id="timer-controls"{{if .TimerOOB}} hx-swap-oob="true"{{end}} style="display:inline-flex; align-items:center; gap:0.35rem;">
+  {{if and .IsHost (ne .Room.Phase "revealed")}}
+    {{if gt .TimerEndsMS 0}}
+      <button type="button" class="btn btn-ghost btn-sm"
+        hx-post="/r/{{.Room.Code}}/timer/stop"
+        hx-target="#timer-controls" hx-swap="outerHTML">Stop Timer</button>
+    {{else if gt .PendingTimerSec 0}}
+      <button type="button" class="btn btn-primary btn-sm"
+        hx-post="/r/{{.Room.Code}}/timer/start"
+        hx-target="#timer-controls" hx-swap="outerHTML">Start Timer</button>
+    {{else}}
+      <form hx-post="/r/{{.Room.Code}}/timer/start" hx-target="#timer-controls" hx-swap="outerHTML" style="display:inline-flex; gap:0.3rem; align-items:center; margin:0;">
+        <input type="number" name="minutes" min="1" max="300" placeholder="min" title="Timer minutes" style="width:62px; padding:0.22rem 0.4rem;" required>
+        <button type="submit" class="btn btn-secondary btn-sm">Start Timer</button>
+      </form>
+    {{end}}
+  {{end}}
+</span>
+{{end}}
+{{end}}

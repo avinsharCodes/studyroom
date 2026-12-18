@@ -215,7 +215,8 @@ func TestCreateAndListTests_SeparatesPublicAndUnlisted(t *testing.T) {
 	}
 }
 
-func TestGetVisibleAnswers_PerQuestionRevealHidesUnrevealedQuestions(t *testing.T) {
+// TestPerQPrivacy verifies per-question reveal hides unrevealed peer answers until unlocked.
+func TestPerQPrivacy(t *testing.T) {
 	_, rs := openTestDB(t)
 	ctx := context.Background()
 
@@ -282,7 +283,8 @@ func TestGetVisibleAnswers_PerQuestionRevealHidesUnrevealedQuestions(t *testing.
 	}
 }
 
-func TestSetRoomDocs_PersistsAndClearsCleanly(t *testing.T) {
+// TestRoomDocs verifies saving and clearing temporary study docs on a room record.
+func TestRoomDocs(t *testing.T) {
 	_, rs := openTestDB(t)
 	ctx := context.Background()
 	sheet := models.BuildDefaultSheet(1, 1, string(models.StyleMCQNumbers), 4, 0, true, false, nil)

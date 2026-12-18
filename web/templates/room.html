@@ -17,7 +17,7 @@
     </div>
 
     <div class="btn-row">
-      <span id="room-timer" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+      {{template "timer_controls.html" .}}
       <button type="button" class="btn btn-secondary btn-sm" onclick="studyCopyText(window.location.origin + '/r/{{.Room.Code}}', 'Room invite link copied')">Copy Invite Link</button>
       {{if .IsHost}}
       <form hx-post="/r/{{.Room.Code}}/auto-admit" hx-target="#waiting-list-box" hx-swap="innerHTML" style="display:inline-flex; align-items:center; gap:0.35rem;">

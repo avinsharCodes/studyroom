@@ -1,7 +1,7 @@
 {{define "reveal_matrix.html"}}
 <div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="true" hidden></div>
 {{if .IsPartial}}
-<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+{{template "timer_controls.html" .}}
 {{end}}
 <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
   <h2 style="margin:0;">Revealed Answers</h2>

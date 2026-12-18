@@ -1,6 +1,6 @@
 {{define "room_stage.html"}}
 {{if .IsPartial}}
-<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+{{template "timer_controls.html" .}}
 <div id="share-controls" hx-swap-oob="true" class="btn-row">
   {{if .IsPresenter}}
   <button type="button" id="btn-share-start" class="btn btn-primary btn-sm">Share Screen</button>
@@ -121,7 +121,7 @@
 
   <div class="panel" style="margin-top:0.75rem; padding:0.9rem;">
     <h4 style="margin-top:0;">Upload Study Material (PDF, Images, or .md)</h4>
-    <p class="muted" style="font-size:0.84rem; margin-bottom:0.5rem;">Members flip pages independently on a protected canvas (blocks text-scanner extensions like Yomitan). Upload 1 PDF, 1 <code>.md</code>, or multiple images.</p>
+    <p class="muted" style="font-size:0.84rem; margin-bottom:0.5rem;">Members flip pages independently on a protected canvas (blocks text-scanner extensions like Yomitan). Files are temporary and auto-deleted when the room ends or after 24h.</p>
     <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
       <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" required style="flex:1; min-width:220px;">
       <button type="submit" class="btn btn-primary btn-sm">Upload to Room</button>

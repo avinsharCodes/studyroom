@@ -242,22 +242,35 @@
       syncShareButtons();
     }
     syncStageMode();
+    refreshHeaderTimer();
   });
 
-  // Room header countdown timer
-  setInterval(function () {
+  function fmtTimer(sec) {
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function refreshHeaderTimer() {
     var timerEl = document.getElementById("room-timer");
     if (!timerEl) return;
     var endsMs = parseInt(timerEl.getAttribute("data-ends-ms") || "0", 10);
-    if (!endsMs || endsMs <= 0) {
-      timerEl.textContent = "No Timer";
+    if (endsMs && endsMs > 0) {
+      var rem = Math.max(0, Math.ceil((endsMs - Date.now()) / 1000));
+      timerEl.textContent = fmtTimer(rem);
       return;
     }
-    var rem = Math.max(0, Math.ceil((endsMs - Date.now()) / 1000));
-    var m = Math.floor(rem / 60);
-    var s = rem % 60;
-    timerEl.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
-  }, 500);
+    var pendSec = parseInt(timerEl.getAttribute("data-pending-sec") || "0", 10);
+    if (pendSec && pendSec > 0) {
+      timerEl.textContent = "Ready " + fmtTimer(pendSec);
+      return;
+    }
+    timerEl.textContent = "No Timer";
+  }
+
+  // Room header countdown timer
+  refreshHeaderTimer();
+  setInterval(refreshHeaderTimer, 500);
 
   syncStageMode();
   connectWS();

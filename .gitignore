@@ -9,7 +9,7 @@ uploads/
 
 # Build artifacts and Go test/coverage outputs
 bin/
-studyroom
+/studyroom
 *.exe
 *.test
 *.out

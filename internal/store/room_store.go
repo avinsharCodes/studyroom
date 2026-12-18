@@ -222,6 +222,7 @@ func (s *RoomStore) GetRoom(ctx context.Context, code string) (RoomRecord, error
 	return r, nil
 }
 
+// SetRoomDocs updates the list of active temporary study files for a room.
 func (s *RoomStore) SetRoomDocs(ctx context.Context, roomCode string, docs []models.RoomDocFile) error {
 	if docs == nil {
 		docs = []models.RoomDocFile{}
@@ -232,6 +233,63 @@ func (s *RoomStore) SetRoomDocs(ctx context.Context, roomCode string, docs []mod
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE rooms SET doc_files_json = ? WHERE code = ?`, string(raw), strings.ToUpper(strings.TrimSpace(roomCode)))
 	return err
+}
+
+// ListRoomsWithDocs returns rooms that still have uploaded file references.
+func (s *RoomStore) ListRoomsWithDocs(ctx context.Context) ([]RoomRecord, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT code, is_closed, closed_at, created_at, doc_files_json
+		 FROM rooms WHERE doc_files_json != '' AND doc_files_json != '[]'`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RoomRecord
+	for rows.Next() {
+		var r RoomRecord
+		var closedInt int
+		var closedAt sql.NullTime
+		var docsJSON string
+		if err := rows.Scan(&r.Code, &closedInt, &closedAt, &r.CreatedAt, &docsJSON); err != nil {
+			return nil, err
+		}
+		r.IsClosed = closedInt == 1
+		if closedAt.Valid {
+			t := closedAt.Time
+			r.ClosedAt = &t
+		}
+		_ = json.Unmarshal([]byte(docsJSON), &r.Docs)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListOpenRooms returns all rooms that are still open along with creation time and docs.
+func (s *RoomStore) ListOpenRooms(ctx context.Context) ([]RoomRecord, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT code, title, created_at, doc_files_json
+		 FROM rooms WHERE is_closed = 0`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RoomRecord
+	for rows.Next() {
+		var r RoomRecord
+		var docsJSON string
+		if err := rows.Scan(&r.Code, &r.Title, &r.CreatedAt, &docsJSON); err != nil {
+			return nil, err
+		}
+		if docsJSON != "" {
+			_ = json.Unmarshal([]byte(docsJSON), &r.Docs)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (s *RoomStore) CloseRoom(ctx context.Context, roomCode string) error {
@@ -397,6 +455,12 @@ func (s *RoomStore) UpdateSheetConfig(ctx context.Context, roomCode string, shee
 		`UPDATE rooms SET sheet_config_json = ?, timer_ends_at = ? WHERE code = ?`,
 		string(sheetJSON), timerEnds, strings.ToUpper(roomCode),
 	)
+	return err
+}
+
+// SetTimer updates or clears timer_ends_at for a room.
+func (s *RoomStore) SetTimer(ctx context.Context, roomCode string, endsAt *time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE rooms SET timer_ends_at = ? WHERE code = ?`, endsAt, strings.ToUpper(strings.TrimSpace(roomCode)))
 	return err
 }
 

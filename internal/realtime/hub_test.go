@@ -228,7 +228,8 @@ func TestHub_SectionTimerExpiresAndAdvancesAtomically(t *testing.T) {
 	}
 }
 
-func TestHub_TracksConnectedParticipantsAcrossConnectAndDisconnect(t *testing.T) {
+// TestHubPresence verifies the hub tracks online participant IDs on connect and disconnect.
+func TestHubPresence(t *testing.T) {
 	hub, _, _, room, host, guest := setupHubAndRoom(t)
 	hostWS, _ := dialTestWS(t, hub, room.Code, host.ID, "host")
 	guestWS, _ := dialTestWS(t, hub, room.Code, guest.ID, "member")

@@ -223,7 +223,8 @@ func TestE2E_ImportAITestAndRunInGroupRoom(t *testing.T) {
 	}
 }
 
-func TestE2E_DocUploadPerQuestionRevealPresenceAndAIBadges(t *testing.T) {
+// TestDocAndPerQFlow checks beta badges, WebSocket presence, PDF upload auth, and per-question reveal grading.
+func TestDocAndPerQFlow(t *testing.T) {
 	tsrv, _ := newE2EServer(t)
 	host := newClient(t)
 	guest := newClient(t)

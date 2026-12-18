@@ -157,6 +157,21 @@ func ReadRoomHostCookie(r *http.Request, roomCode string) string {
 	return strings.TrimSpace(c.Value)
 }
 
+// ClearRoomCookies expires member and host session cookies for a closed room.
+func ClearRoomCookies(w http.ResponseWriter, r *http.Request, roomCode string) {
+	for _, name := range []string{roomSessionCookieName(roomCode), roomHostCookieName(roomCode)} {
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   r.TLS != nil,
+			MaxAge:   -1,
+		})
+	}
+}
+
 func HasHostSecret(rawToken, expectedHash string) bool {
 	if strings.TrimSpace(rawToken) == "" || expectedHash == "" {
 		return false

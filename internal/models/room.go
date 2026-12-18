@@ -30,10 +30,12 @@ const (
 	RevealPerQuestion = "per_question"
 )
 
+// RoomDocFile holds metadata for a temporary file uploaded to a room.
 type RoomDocFile struct {
 	StoredName   string `json:"stored_name"`
 	OriginalName string `json:"original_name"`
 	Kind         string `json:"kind"` // "pdf" | "image" | "markdown"
+	UploadedAt   int64  `json:"uploaded_at,omitempty"`
 }
 
 type SheetQuestion struct {

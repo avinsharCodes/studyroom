@@ -57,6 +57,9 @@ func (s *Server) registerPageAndRoomRoutes() {
 	s.mux.HandleFunc("POST /r/{code}/next-question", s.handleNextQuestion)
 	s.mux.HandleFunc("POST /r/{code}/question-key", s.handleQuestionKey)
 
+	s.mux.HandleFunc("POST /r/{code}/timer/start", s.handleStartTimer)
+	s.mux.HandleFunc("POST /r/{code}/timer/stop", s.handleStopTimer)
+
 	s.mux.HandleFunc("GET /r/{code}/partials/waiting", s.handlePartialWaiting)
 	s.mux.HandleFunc("GET /r/{code}/partials/participants", s.handlePartialParticipants)
 	s.mux.HandleFunc("GET /r/{code}/partials/stage", s.handlePartialStage)
@@ -149,6 +152,7 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Timer does not auto-start on room creation; host starts it manually inside the room.
 	room, _, err := s.rooms.CreateRoom(r.Context(), store.CreateRoomInput{
 		Title:           title,
 		Mode:            mode,
@@ -159,16 +163,13 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		HostSessionHash: models.HashSecret(sessToken),
 		Sheet:           sheet,
 		ActiveTestID:    testID,
-		DurationSeconds: durSec,
+		DurationSeconds: 0,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	if room.TimerEndsAt != nil {
-		s.hub.StartSectionTimer(room.Code, room.RoundNumber, 0, *room.TimerEndsAt)
-	}
+	_ = durSec
 
 	SetRoomSessionCookie(w, r, room.Code, sessToken)
 	SetRoomHostCookie(w, r, room.Code, hostToken)
@@ -187,8 +188,12 @@ func (s *Server) handleRoomPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	w.Header().Set("Pragma", "no-cache")
+
 	if room.IsClosed {
-		s.renderPage(w, http.StatusOK, "room_closed.html", map[string]any{
+		ClearRoomCookies(w, r, room.Code)
+		s.renderPage(w, http.StatusGone, "room_closed.html", map[string]any{
 			"Title":     "Room Closed — " + room.Title,
 			"ActiveNav": "home",
 			"Room":      room,
@@ -246,7 +251,11 @@ func (s *Server) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	w.Header().Set("Pragma", "no-cache")
+
 	if room.IsClosed {
+		ClearRoomCookies(w, r, room.Code)
 		s.renderPage(w, http.StatusGone, "room_closed.html", map[string]any{
 			"Title":     "Room Closed — " + room.Title,
 			"ActiveNav": "home",
@@ -431,20 +440,12 @@ func (s *Server) handleConfigSheet(w http.ResponseWriter, r *http.Request) {
 		sheet.RevealMode = models.RevealPerQuestion
 	}
 
-	var timerEnds *time.Time
-	if durMin > 0 {
-		t := time.Now().UTC().Add(time.Duration(durMin) * time.Minute)
-		timerEnds = &t
-	}
-	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, sheet, timerEnds, true); err != nil {
+	// Save configured timer duration without auto-starting; host starts it manually.
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, sheet, nil, true); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if timerEnds != nil {
-		s.hub.StartSectionTimer(room.Code, room.RoundNumber, 0, *timerEnds)
-	} else {
-		s.hub.CancelTimer(room.Code)
-	}
+	s.hub.CancelTimer(room.Code)
 	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
 	updatedRoom, _ := s.rooms.GetRoom(r.Context(), room.Code)
 	s.renderSheetPartial(w, r, updatedRoom, host)
@@ -562,16 +563,14 @@ func (s *Server) handleStartTestRound(w http.ResponseWriter, r *http.Request) {
 			dur = rec.Definition.Sections[0].DurationSeconds
 		}
 	}
-	if err := s.rooms.StartNextRound(r.Context(), room.Code, "test", rec.ID, room.Sheet, dur); err != nil {
+	// Leave timer_ends_at empty until host manually clicks Start Timer.
+	if err := s.rooms.StartNextRound(r.Context(), room.Code, "test", rec.ID, room.Sheet, 0); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	_ = dur
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
-	if updated.TimerEndsAt != nil {
-		s.hub.StartSectionTimer(updated.Code, updated.RoundNumber, 0, *updated.TimerEndsAt)
-	} else {
-		s.hub.CancelTimer(updated.Code)
-	}
+	s.hub.CancelTimer(updated.Code)
 	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
 	s.renderStagePartial(w, r, updated, host)
 }
@@ -782,25 +781,24 @@ func (s *Server) handleNextRound(w http.ResponseWriter, r *http.Request) {
 		sheet.RevealMode = models.RevealPerQuestion
 	}
 
-	if err := s.rooms.StartNextRound(r.Context(), room.Code, "screen", "", sheet, durMin*60); err != nil {
+	if err := s.rooms.StartNextRound(r.Context(), room.Code, "screen", "", sheet, 0); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
-	if updated.TimerEndsAt != nil {
-		s.hub.StartSectionTimer(updated.Code, updated.RoundNumber, 0, *updated.TimerEndsAt)
-	} else {
-		s.hub.CancelTimer(updated.Code)
-	}
+	s.hub.CancelTimer(updated.Code)
 	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants", "history")
 	s.renderSheetPartial(w, r, updated, host)
 }
 
+// handleCloseRoom marks a room closed and deletes any temporary study files on disk.
 func (s *Server) handleCloseRoom(w http.ResponseWriter, r *http.Request) {
 	room, _, ok := s.requireHost(w, r)
 	if !ok {
 		return
 	}
+	s.removeDocs(room.Docs)
+	_ = s.rooms.SetRoomDocs(r.Context(), room.Code, nil)
 	if err := s.rooms.CloseRoom(r.Context(), room.Code); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -814,6 +812,190 @@ func (s *Server) handleCloseRoom(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/r/"+room.Code, http.StatusSeeOther)
 }
 
+// docDir returns the dedicated directory for temporary room study files.
+func (s *Server) docDir() string {
+	return filepath.Join(s.cfg.UploadDir, "room_docs")
+}
+
+// docTTL returns the configured retention duration for room uploads (default 24h).
+func (s *Server) docTTL() time.Duration {
+	if s.cfg.DocTTL > 0 {
+		return s.cfg.DocTTL
+	}
+	return 24 * time.Hour
+}
+
+// emptyTTL returns how long an empty room stays open before auto-closing (default 5m).
+func (s *Server) emptyTTL() time.Duration {
+	if s.cfg.EmptyTTL > 0 {
+		return s.cfg.EmptyTTL
+	}
+	return 5 * time.Minute
+}
+
+// CleanEmptyRooms auto-closes open rooms with zero connected members past EmptyTTL.
+func (s *Server) CleanEmptyRooms(ctx context.Context) int {
+	ttl := s.emptyTTL()
+	now := time.Now().UTC()
+	closed := 0
+
+	openRooms, err := s.rooms.ListOpenRooms(ctx)
+	if err != nil {
+		return 0
+	}
+	for _, r := range openRooms {
+		if len(s.hub.ConnectedParticipantIDs(r.Code)) > 0 {
+			continue
+		}
+		since := r.CreatedAt
+		if leftAt, ok := s.hub.EmptySince(r.Code); ok && !leftAt.IsZero() {
+			since = leftAt
+		}
+		if now.Sub(since) <= ttl {
+			continue
+		}
+		s.removeDocs(r.Docs)
+		_ = s.rooms.SetRoomDocs(ctx, r.Code, nil)
+		if err := s.rooms.CloseRoom(ctx, r.Code); err == nil {
+			s.hub.CloseRoom(r.Code)
+			closed++
+		}
+	}
+	return closed
+}
+
+// handleStartTimer lets the host start or restart the configured room countdown manually.
+func (s *Server) handleStartTimer(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if room.Phase != "active" {
+		http.Error(w, "timer can only start in an active round", http.StatusConflict)
+		return
+	}
+	_ = r.ParseForm()
+	var activeTest *store.TestRecord
+	if room.Mode == "test" && room.ActiveTestID != "" {
+		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
+			activeTest = &rec
+		}
+	}
+
+	durSec := pendingSec(room, activeTest)
+	if minVal, err := strconv.Atoi(strings.TrimSpace(r.FormValue("minutes"))); err == nil && minVal > 0 {
+		durSec = minVal * 60
+		if room.Mode != "test" {
+			room.Sheet.DurationSeconds = durSec
+			_ = s.rooms.UpdateSheetConfig(r.Context(), room.Code, room.Sheet, room.TimerEndsAt, false)
+		}
+	}
+	if durSec <= 0 {
+		http.Error(w, "enter timer minutes greater than 0", http.StatusBadRequest)
+		return
+	}
+
+	deadline := time.Now().UTC().Add(time.Duration(durSec) * time.Second)
+	if err := s.rooms.SetTimer(r.Context(), room.Code, &deadline); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.StartSectionTimer(room.Code, room.RoundNumber, room.ActiveSectionIndex, deadline)
+	s.hub.BroadcastSync(room.Code, "stage", "sheet")
+
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	data, _ := s.buildRoomViewData(r, updated, host)
+	data["IsPartial"] = true
+	s.renderPartial(w, http.StatusOK, "timer_controls.html", data)
+}
+
+// handleStopTimer cancels the active countdown timer without clearing the configured duration.
+func (s *Server) handleStopTimer(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if err := s.rooms.SetTimer(r.Context(), room.Code, nil); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.CancelTimer(room.Code)
+	s.hub.BroadcastSync(room.Code, "stage", "sheet")
+
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	data, _ := s.buildRoomViewData(r, updated, host)
+	data["IsPartial"] = true
+	s.renderPartial(w, http.StatusOK, "timer_controls.html", data)
+}
+
+// removeDocs deletes a slice of stored room doc files from disk.
+func (s *Server) removeDocs(docs []models.RoomDocFile) {
+	dir := s.docDir()
+	for _, d := range docs {
+		if d.StoredName != "" {
+			_ = os.Remove(filepath.Join(dir, filepath.Base(d.StoredName)))
+		}
+	}
+}
+
+// CleanDocs deletes uploaded files belonging to closed rooms, expired rooms, or stale orphans.
+func (s *Server) CleanDocs(ctx context.Context) int {
+	ttl := s.docTTL()
+	now := time.Now().UTC()
+	cleaned := 0
+	keep := make(map[string]bool)
+
+	rooms, err := s.rooms.ListRoomsWithDocs(ctx)
+	if err == nil {
+		for _, r := range rooms {
+			expired := r.IsClosed
+			if !expired {
+				for _, d := range r.Docs {
+					ts := r.CreatedAt
+					if d.UploadedAt > 0 {
+						ts = time.Unix(d.UploadedAt, 0).UTC()
+					}
+					if now.Sub(ts) > ttl {
+						expired = true
+						break
+					}
+				}
+			}
+			if expired {
+				s.removeDocs(r.Docs)
+				_ = s.rooms.SetRoomDocs(ctx, r.Code, nil)
+				if !r.IsClosed {
+					s.hub.BroadcastSync(r.Code, "stage")
+				}
+				cleaned++
+				continue
+			}
+			for _, d := range r.Docs {
+				if d.StoredName != "" {
+					keep[filepath.Base(d.StoredName)] = true
+				}
+			}
+		}
+	}
+
+	// Remove any orphaned temporary files past TTL in room_docs/.
+	dir := s.docDir()
+	entries, err := os.ReadDir(dir)
+	if err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || keep[ent.Name()] {
+				continue
+			}
+			info, err := ent.Info()
+			if err == nil && now.Sub(info.ModTime().UTC()) > ttl {
+				_ = os.Remove(filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
+	return cleaned
+}
+
+// handleRoomDocsUpload validates and saves temporary room docs (PDF, images, or .md).
 func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 	room, host, ok := s.requireHost(w, r)
 	if !ok {
@@ -836,13 +1018,13 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	type pendingFile struct {
-		origName string
-		ext      string
-		kind     string
-		data     []byte
+	type docItem struct {
+		name string
+		ext  string
+		kind string
+		data []byte
 	}
-	var validated []pendingFile
+	var items []docItem
 	var batchKind string
 	for _, hdr := range headers {
 		f, err := hdr.Open()
@@ -857,7 +1039,7 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ext := strings.ToLower(filepath.Ext(hdr.Filename))
-		kind, err := validateRoomDocBytes(ext, raw)
+		kind, err := checkDocBytes(ext, raw)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("%s: %v", hdr.Filename, err), http.StatusBadRequest)
 			return
@@ -868,46 +1050,45 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cannot mix PDF, images, and markdown in a single upload", http.StatusBadRequest)
 			return
 		}
-		validated = append(validated, pendingFile{
-			origName: filepath.Base(hdr.Filename),
-			ext:      ext,
-			kind:     kind,
-			data:     raw,
+		items = append(items, docItem{
+			name: filepath.Base(hdr.Filename),
+			ext:  ext,
+			kind: kind,
+			data: raw,
 		})
 	}
-	if (batchKind == "pdf" || batchKind == "markdown") && len(validated) > 1 {
+	if (batchKind == "pdf" || batchKind == "markdown") && len(items) > 1 {
 		http.Error(w, "upload one PDF or Markdown file at a time (or multiple images)", http.StatusBadRequest)
 		return
 	}
-	if err := os.MkdirAll(s.cfg.UploadDir, 0o755); err != nil {
+	dir := s.docDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	var savedDocs []models.RoomDocFile
-	for _, pf := range validated {
+	nowSec := time.Now().UTC().Unix()
+	var docs []models.RoomDocFile
+	for _, it := range items {
 		tok, err := models.RandomToken(12)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		stored := tok + pf.ext
-		if err := os.WriteFile(filepath.Join(s.cfg.UploadDir, stored), pf.data, 0o644); err != nil {
+		stored := tok + it.ext
+		if err := os.WriteFile(filepath.Join(dir, stored), it.data, 0o644); err != nil {
 			http.Error(w, "failed writing uploaded file", http.StatusInternalServerError)
 			return
 		}
-		savedDocs = append(savedDocs, models.RoomDocFile{
+		docs = append(docs, models.RoomDocFile{
 			StoredName:   stored,
-			OriginalName: pf.origName,
-			Kind:         pf.kind,
+			OriginalName: it.name,
+			Kind:         it.kind,
+			UploadedAt:   nowSec,
 		})
 	}
-	for _, old := range room.Docs {
-		if old.StoredName != "" {
-			_ = os.Remove(filepath.Join(s.cfg.UploadDir, filepath.Base(old.StoredName)))
-		}
-	}
-	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, savedDocs); err != nil {
+	s.removeDocs(room.Docs)
+	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, docs); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -916,7 +1097,8 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 	s.renderStagePartial(w, r, updated, host)
 }
 
-func validateRoomDocBytes(ext string, raw []byte) (string, error) {
+// checkDocBytes verifies file extension matches magic bytes or valid UTF-8 text.
+func checkDocBytes(ext string, raw []byte) (string, error) {
 	switch ext {
 	case ".pdf":
 		trimmed := bytes.TrimSpace(raw)
@@ -946,16 +1128,13 @@ func validateRoomDocBytes(ext string, raw []byte) (string, error) {
 	}
 }
 
+// handleRoomDocsClear deletes active temporary study files for a room.
 func (s *Server) handleRoomDocsClear(w http.ResponseWriter, r *http.Request) {
 	room, host, ok := s.requireHost(w, r)
 	if !ok {
 		return
 	}
-	for _, old := range room.Docs {
-		if old.StoredName != "" {
-			_ = os.Remove(filepath.Join(s.cfg.UploadDir, filepath.Base(old.StoredName)))
-		}
-	}
+	s.removeDocs(room.Docs)
 	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, nil); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -965,6 +1144,7 @@ func (s *Server) handleRoomDocsClear(w http.ResponseWriter, r *http.Request) {
 	s.renderStagePartial(w, r, updated, host)
 }
 
+// handleRoomDocServe streams an uploaded file to admitted participants unless expired.
 func (s *Server) handleRoomDocServe(w http.ResponseWriter, r *http.Request) {
 	room, _, ok := s.requireParticipant(w, r, true)
 	if !ok {
@@ -976,6 +1156,12 @@ func (s *Server) handleRoomDocServe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	doc := room.Docs[idx]
+	if doc.UploadedAt > 0 && time.Since(time.Unix(doc.UploadedAt, 0).UTC()) > s.docTTL() {
+		s.removeDocs(room.Docs)
+		_ = s.rooms.SetRoomDocs(r.Context(), room.Code, nil)
+		http.NotFound(w, r)
+		return
+	}
 	name := filepath.Base(doc.StoredName)
 	if name == "." || name == "/" || strings.Contains(name, "..") {
 		http.NotFound(w, r)
@@ -987,7 +1173,7 @@ func (s *Server) handleRoomDocServe(w http.ResponseWriter, r *http.Request) {
 	if doc.Kind == "markdown" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
-	http.ServeFile(w, r, filepath.Join(s.cfg.UploadDir, name))
+	http.ServeFile(w, r, filepath.Join(s.docDir(), name))
 }
 
 func (s *Server) handleRevealQuestion(w http.ResponseWriter, r *http.Request) {
@@ -1245,6 +1431,10 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 	if room.TimerEndsAt != nil {
 		timerEpoch = room.TimerEndsAt.UnixMilli()
 	}
+	pendSec := 0
+	if room.TimerEndsAt == nil && room.Phase == "active" {
+		pendSec = pendingSec(room, activeTest)
+	}
 
 	lockOnSelect := room.Sheet.LockOnSelect
 	if room.Mode == "test" && activeTest != nil {
@@ -1255,7 +1445,7 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 	docsBytes, _ := json.Marshal(room.Docs)
 
 	connectedMap := s.hub.ConnectedParticipantIDs(room.Code)
-	connectedCount, submittedCount := computePresenceProgress(admitted, connectedMap, statuses)
+	connectedCount, submittedCount := presenceStats(admitted, connectedMap, statuses)
 	allSubmitted := len(admitted) > 0 && submittedCount == len(admitted)
 
 	isPerQ := room.Mode == "screen" && room.Sheet.RevealMode == models.RevealPerQuestion && room.Phase != "revealed"
@@ -1346,6 +1536,7 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 		"RevealRows":      revealRows,
 		"RevealScores":    revealScores,
 		"TimerEndsMS":     timerEpoch,
+		"PendingTimerSec": pendSec,
 		"ICEServersJSON":  s.iceJSON,
 	}, nil
 }
@@ -1502,17 +1693,18 @@ func (s *Server) renderWaitingPartial(w http.ResponseWriter, ctx context.Context
 	})
 }
 
-func computePresenceProgress(admitted []store.ParticipantRecord, connected map[string]bool, statuses map[string]store.SubmissionStatus) (int, int) {
-	connCnt, subCnt := 0, 0
+// presenceStats counts online members and submitted answer sheets for a room.
+func presenceStats(admitted []store.ParticipantRecord, online map[string]bool, statuses map[string]store.SubmissionStatus) (int, int) {
+	conn, sub := 0, 0
 	for _, p := range admitted {
-		if connected[p.ID] {
-			connCnt++
+		if online[p.ID] {
+			conn++
 		}
 		if statuses[p.ID].IsLocked {
-			subCnt++
+			sub++
 		}
 	}
-	return connCnt, subCnt
+	return conn, sub
 }
 
 func (s *Server) renderParticipantsPartial(w http.ResponseWriter, ctx context.Context, room store.RoomRecord, viewer store.ParticipantRecord) {
@@ -1525,7 +1717,7 @@ func (s *Server) renderParticipantsPartial(w http.ResponseWriter, ctx context.Co
 		}
 	}
 	connectedMap := s.hub.ConnectedParticipantIDs(room.Code)
-	connectedCount, submittedCount := computePresenceProgress(admitted, connectedMap, statuses)
+	connectedCount, submittedCount := presenceStats(admitted, connectedMap, statuses)
 	allSubmitted := len(admitted) > 0 && submittedCount == len(admitted)
 
 	isPerQ := room.Mode == "screen" && room.Sheet.RevealMode == models.RevealPerQuestion && room.Phase != "revealed"
@@ -1569,6 +1761,7 @@ func (s *Server) renderStagePartial(w http.ResponseWriter, r *http.Request, room
 		return
 	}
 	data["IsPartial"] = true
+	data["TimerOOB"] = true
 	s.renderPartial(w, http.StatusOK, "room_stage.html", data)
 }
 
@@ -1579,9 +1772,24 @@ func (s *Server) renderSheetPartial(w http.ResponseWriter, r *http.Request, room
 		return
 	}
 	data["IsPartial"] = true
+	data["TimerOOB"] = true
 	if room.Phase == "revealed" {
 		s.renderPartial(w, http.StatusOK, "reveal_matrix.html", data)
 		return
 	}
 	s.renderPartial(w, http.StatusOK, "answer_sheet.html", data)
+}
+
+// pendingSec returns the configured unstarted timer duration in seconds for an active round.
+func pendingSec(room store.RoomRecord, test *store.TestRecord) int {
+	if room.Mode == "test" && test != nil {
+		if test.Definition.Config.AllowSectionJump {
+			return test.Definition.TotalDurationSeconds()
+		}
+		if room.ActiveSectionIndex >= 0 && room.ActiveSectionIndex < len(test.Definition.Sections) {
+			return test.Definition.Sections[room.ActiveSectionIndex].DurationSeconds
+		}
+		return 0
+	}
+	return room.Sheet.DurationSeconds
 }

@@ -1,7 +1,7 @@
 {{define "answer_sheet.html"}}
 <div class="sheet-meta" data-opt-cols="{{.SheetOptCols}}" data-revealed="{{if and .IsPerQuestion .ActiveQRevealed}}true{{else}}false{{end}}" hidden></div>
 {{if .IsPartial}}
-<span id="room-timer" hx-swap-oob="true" class="badge badge-accent tabular" data-ends-ms="{{.TimerEndsMS}}" style="font-size:0.95rem; padding:0.32rem 0.75rem;">No Timer</span>
+{{template "timer_controls.html" .}}
 {{end}}
 
 {{if and .IsPerQuestion .ActiveQuestion}}

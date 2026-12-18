@@ -43,6 +43,12 @@ func main() {
 		log.Fatalf("init server: %v", err)
 	}
 
+	// Sweep expired or closed room uploads on startup and every 15 minutes.
+	cleanCtx, stopClean := context.WithCancel(context.Background())
+	defer stopClean()
+	srv.CleanDocs(cleanCtx)
+	go runDocCleaner(cleanCtx, srv)
+
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Handler(),
@@ -65,8 +71,28 @@ func main() {
 		}
 	case sig := <-sigCh:
 		log.Printf("received %s, shutting down...", sig)
+		stopClean()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
+	}
+}
+
+// runDocCleaner periodically deletes expired uploads and auto-closes empty rooms.
+func runDocCleaner(ctx context.Context, srv *server.Server) {
+	tk := time.NewTicker(1 * time.Minute)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			if n := srv.CleanDocs(ctx); n > 0 {
+				log.Printf("cleaned temporary docs for %d room(s)", n)
+			}
+			if n := srv.CleanEmptyRooms(ctx); n > 0 {
+				log.Printf("auto-closed %d empty room(s)", n)
+			}
+		}
 	}
 }

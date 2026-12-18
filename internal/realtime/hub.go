@@ -58,6 +58,7 @@ type roomState struct {
 	sharingActive bool
 	presenterID   string
 	timer         *time.Timer
+	emptySince    time.Time
 }
 
 type Hub struct {
@@ -111,6 +112,7 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 	}
 	firstSocketForParticipant = !alreadyHere
 	rs.clients[cl] = struct{}{}
+	rs.emptySince = time.Time{}
 	if rs.sharingActive && rs.presenterID != "" && rs.presenterID != participantID {
 		notifyPresenterID = rs.presenterID
 	}
@@ -143,6 +145,9 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 			if st.sharingActive && st.presenterID == participantID && !stillConnected {
 				st.sharingActive = false
 				wasPresenter = true
+			}
+			if len(st.clients) == 0 {
+				st.emptySince = time.Now().UTC()
 			}
 		}
 		h.mu.Unlock()
@@ -511,4 +516,16 @@ func (h *Hub) sendToParticipant(roomCode, targetID string, msg OutboundMessage) 
 	for _, cl := range list {
 		cl.enqueue(data)
 	}
+}
+
+// EmptySince returns when the last connected client left the room, if tracked.
+func (h *Hub) EmptySince(roomCode string) (time.Time, bool) {
+	code := strings.ToUpper(roomCode)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rs, ok := h.rooms[code]
+	if !ok || rs.emptySince.IsZero() || len(rs.clients) > 0 {
+		return time.Time{}, false
+	}
+	return rs.emptySince, true
 }
