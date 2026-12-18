@@ -621,16 +621,24 @@ func (s *Server) handleSaveRoomAnswers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "round is already locked", http.StatusConflict)
 		return
 	}
+	var activeTest *store.TestRecord
+	if room.Mode == "test" && room.ActiveTestID != "" {
+		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
+			activeTest = &rec
+		}
+	}
+	if locked, msg := sheetLockedUntilStart(room, activeTest); locked {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
 	lock := r.FormValue("lock") == "1"
 	lockOnSelect := room.Sheet.LockOnSelect
-	if room.Mode == "test" && room.ActiveTestID != "" {
-		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
-			lockOnSelect = rec.Definition.Config.LockOnSelect
-		}
+	if activeTest != nil {
+		lockOnSelect = activeTest.Definition.Config.LockOnSelect
 	}
 
 	for k, vals := range r.PostForm {
@@ -904,9 +912,7 @@ func (s *Server) handleStartTimer(w http.ResponseWriter, r *http.Request) {
 	s.hub.BroadcastSync(room.Code, "stage", "sheet")
 
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
-	data, _ := s.buildRoomViewData(r, updated, host)
-	data["IsPartial"] = true
-	s.renderPartial(w, http.StatusOK, "timer_controls.html", data)
+	s.renderTimerUpdate(w, r, updated, host)
 }
 
 // handleStopTimer cancels the active countdown timer without clearing the configured duration.
@@ -923,9 +929,36 @@ func (s *Server) handleStopTimer(w http.ResponseWriter, r *http.Request) {
 	s.hub.BroadcastSync(room.Code, "stage", "sheet")
 
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
-	data, _ := s.buildRoomViewData(r, updated, host)
+	s.renderTimerUpdate(w, r, updated, host)
+}
+
+// renderTimerUpdate writes updated timer controls plus OOB answer-sheet HTML so gated sheets unlock immediately.
+func (s *Server) renderTimerUpdate(w http.ResponseWriter, r *http.Request, room store.RoomRecord, viewer store.ParticipantRecord) {
+	data, err := s.buildRoomViewData(r, room, viewer)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	data["IsPartial"] = true
-	s.renderPartial(w, http.StatusOK, "timer_controls.html", data)
+	var buf bytes.Buffer
+	if err := s.partials.ExecuteTemplate(&buf, "timer_controls.html", data); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	sheetData := make(map[string]any, len(data))
+	for k, v := range data {
+		sheetData[k] = v
+	}
+	sheetData["IsPartial"] = false
+	if room.Phase != "revealed" {
+		_, _ = fmt.Fprint(&buf, `<div id="answer-sheet-pane" hx-swap-oob="innerHTML">`)
+		_ = s.partials.ExecuteTemplate(&buf, "answer_sheet.html", sheetData)
+		_, _ = fmt.Fprint(&buf, `</div>`)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = buf.WriteTo(w)
 }
 
 // removeDocs deletes a slice of stored room doc files from disk.
@@ -1435,6 +1468,7 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 	if room.TimerEndsAt == nil && room.Phase == "active" {
 		pendSec = pendingSec(room, activeTest)
 	}
+	sheetBlocked, blockMsg := sheetLockedUntilStart(room, activeTest)
 
 	lockOnSelect := room.Sheet.LockOnSelect
 	if room.Mode == "test" && activeTest != nil {
@@ -1537,6 +1571,8 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 		"RevealScores":    revealScores,
 		"TimerEndsMS":     timerEpoch,
 		"PendingTimerSec": pendSec,
+		"SheetBlocked":    sheetBlocked,
+		"SheetBlockReason": blockMsg,
 		"ICEServersJSON":  s.iceJSON,
 	}, nil
 }
@@ -1792,4 +1828,18 @@ func pendingSec(room store.RoomRecord, test *store.TestRecord) int {
 		return 0
 	}
 	return room.Sheet.DurationSeconds
+}
+
+// sheetLockedUntilStart blocks answering and submission until a pending test or configured timer starts.
+func sheetLockedUntilStart(room store.RoomRecord, test *store.TestRecord) (bool, string) {
+	if room.Phase == "revealed" {
+		return false, ""
+	}
+	if room.Mode == "test" && (room.Phase != "active" || room.ActiveTestID == "") {
+		return true, "Waiting for the host to launch the test. The answer sheet will appear when the test starts."
+	}
+	if room.Phase == "active" && room.TimerEndsAt == nil && pendingSec(room, test) > 0 {
+		return true, "Waiting for the host to start the timer. Answer entry and submission will unlock once the timer starts."
+	}
+	return false, ""
 }

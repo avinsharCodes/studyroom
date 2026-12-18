@@ -407,6 +407,15 @@ func TestAllowJumpTimer(t *testing.T) {
 	}
 	code, hostCookies := createRoomViaHTTP(t, h, "Jump Room", "test", "2222", true)
 
+	// In test-mode lobby before test starts, answer sheet must be hidden.
+	lobbyReq := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(lobbyReq, hostCookies)
+	lobbyRec := httptest.NewRecorder()
+	h.ServeHTTP(lobbyRec, lobbyReq)
+	if !strings.Contains(lobbyRec.Body.String(), "Waiting to Start") || strings.Contains(lobbyRec.Body.String(), "Submit Final") {
+		t.Fatalf("expected locked answer sheet in test lobby before test launch, got:\n%s", lobbyRec.Body.String())
+	}
+
 	startReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/start-test", strings.NewReader(url.Values{"test_id": {trec.ID}}.Encode()))
 	startReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	addCookies(startReq, hostCookies)
@@ -423,6 +432,23 @@ func TestAllowJumpTimer(t *testing.T) {
 	}
 	if !strings.Contains(startRec.Body.String(), `data-pending-sec="150"`) || !strings.Contains(startRec.Body.String(), "Start Timer") {
 		t.Fatalf("expected staged 150s timer and Start Timer button, got:\n%s", startRec.Body.String())
+	}
+
+	// Answer sheet must stay hidden and /answers rejected before timer starts.
+	shBefore := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(shBefore, hostCookies)
+	shRecBefore := httptest.NewRecorder()
+	h.ServeHTTP(shRecBefore, shBefore)
+	if !strings.Contains(shRecBefore.Body.String(), "Waiting to Start") || strings.Contains(shRecBefore.Body.String(), "Submit Final") {
+		t.Fatalf("expected locked answer sheet before Start Timer, got:\n%s", shRecBefore.Body.String())
+	}
+	ansBefore := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_q1": {"1"}}.Encode()))
+	ansBefore.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(ansBefore, hostCookies)
+	ansRecBefore := httptest.NewRecorder()
+	h.ServeHTTP(ansRecBefore, ansBefore)
+	if ansRecBefore.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict answering before timer starts, got %d", ansRecBefore.Code)
 	}
 
 	// Host starts timer manually inside the room -> sets combined ~150s deadline.

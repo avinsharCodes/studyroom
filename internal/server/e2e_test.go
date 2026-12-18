@@ -216,6 +216,13 @@ func TestE2E_ImportAITestAndRunInGroupRoom(t *testing.T) {
 		t.Fatalf("expected imported question in room stage, got:\n%s", stageBody)
 	}
 
+	// Timed test must block answers until the host clicks Start Timer.
+	blockedResp, _ := mustPostForm(t, host, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_q1": {"2"}})
+	if blockedResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict before timer starts, got %d", blockedResp.StatusCode)
+	}
+
+	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/timer/start", url.Values{})
 	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_q1": {"2"}, "lock": {"1"}})
 	_, revBody := mustPostForm(t, host, tsrv.URL+"/r/"+code+"/reveal", url.Values{})
 	if !strings.Contains(revBody, "1/1") {

@@ -4,7 +4,21 @@
 {{template "timer_controls.html" .}}
 {{end}}
 
-{{if and .IsPerQuestion .ActiveQuestion}}
+{{if .SheetBlocked}}
+  <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Answer Sheet</h2>
+    <span class="badge badge-warn">Waiting to Start</span>
+  </div>
+  <div class="panel-subtle">
+    <p style="margin:0 0 0.65rem;">{{.SheetBlockReason}}</p>
+    {{if and .IsHost (gt .PendingTimerSec 0)}}
+    <button type="button" class="btn btn-primary btn-sm"
+      hx-post="/r/{{.Room.Code}}/timer/start"
+      hx-target="#timer-controls"
+      hx-swap="outerHTML">Start Timer &amp; Unlock Sheet</button>
+    {{end}}
+  </div>
+{{else if and .IsPerQuestion .ActiveQuestion}}
   {{$sq := .ActiveQuestion}}
   {{$cur := index $.MyAnswers $sq.Key}}
   {{$isLocked := and $.LockOnSelect (ne $cur "")}}
@@ -282,7 +296,7 @@
   </form>
 {{end}}
 
-{{if and .IsHost (ne .Room.Mode "test")}}
+{{if and .IsHost (not .SheetBlocked) (ne .Room.Mode "test")}}
 <details style="margin-top:0.9rem;">
   <summary style="font-size:0.86rem;">Manage Questions (+ Add / Change Type)</summary>
   <form hx-post="/r/{{.Room.Code}}/add-question" hx-target="#answer-sheet-pane" hx-swap="innerHTML" style="margin-top:0.55rem;" class="panel-subtle">
@@ -304,7 +318,7 @@
 </details>
 {{end}}
 
-{{if and .IsHost (not .IsPerQuestion)}}
+{{if and .IsHost (not .SheetBlocked) (not .IsPerQuestion)}}
 <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
 <button type="button" class="btn btn-primary" style="width:100%;"
   hx-post="/r/{{.Room.Code}}/reveal"
