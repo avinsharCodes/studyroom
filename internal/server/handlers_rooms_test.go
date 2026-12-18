@@ -706,3 +706,85 @@ func TestRoom_ConnectedCountAndProgressSummary(t *testing.T) {
 		t.Fatalf("expected Connected and Submitted summary in participants_bar, got %d:\n%s", pRec.Code, body)
 	}
 }
+
+func TestRevealMatrix_ApplyAndGradeAndPerUserMetrics(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+
+	// Create room starting at Q5 with 3 questions
+	form := url.Values{
+		"title":          {"Metrics Room"},
+		"mode":           {"screen"},
+		"pin":            {"1234"},
+		"host_name":      {"HostAvi"},
+		"start_number":   {"5"},
+		"question_count": {"3"},
+		"default_style":  {"mcq_numbers"},
+		"option_count":   {"4"},
+		"auto_admit":     {"1"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/rooms", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	loc := strings.Split(rec.Header().Get("Location"), "?")[0]
+	code := strings.Split(strings.Trim(loc, "/"), "/")[1]
+	hostCookies := rec.Result().Cookies()
+
+	// Confirm Shared Stage page exposes direct upload option alongside Share Screen
+	roomReq := httptest.NewRequest(http.MethodGet, "/r/"+code, nil)
+	addCookies(roomReq, hostCookies)
+	roomRec := httptest.NewRecorder()
+	h.ServeHTTP(roomRec, roomReq)
+	if !strings.Contains(roomRec.Body.String(), "Upload PDF / Image / MD") {
+		t.Fatalf("expected Shared Stage header upload option for host")
+	}
+
+	// Guest joins
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"MemberB"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	// Host answers Q5=2 (right), Q6=1 (wrong), Q7="" (unanswered)
+	hAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_5": {"2"}, "q_6": {"1"}, "q_7": {""}}.Encode()))
+	hAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(hAns, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), hAns)
+
+	// Guest answers Q5=2 (right), Q6=3 (right), Q7=4 (right)
+	gAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_5": {"2"}, "q_6": {"3"}, "q_7": {"4"}}.Encode()))
+	gAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(gAns, guestCookies)
+	h.ServeHTTP(httptest.NewRecorder(), gAns)
+
+	// Host reveals
+	revReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/reveal", nil)
+	addCookies(revReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), revReq)
+
+	// Simulate real browser submission of #end-answer-key-form: inline key_* are empty strings while quick answer_key has sequential answers "2, 3, 4"
+	akForm := url.Values{
+		"key_5":      {""},
+		"key_6":      {""},
+		"key_7":      {""},
+		"answer_key": {"2, 3, 4"},
+	}
+	akReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answer-key", strings.NewReader(akForm.Encode()))
+	akReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(akReq, hostCookies)
+	akRec := httptest.NewRecorder()
+	h.ServeHTTP(akRec, akReq)
+
+	akBody := akRec.Body.String()
+	if akRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on answer-key, got %d", akRec.Code)
+	}
+	// Verify Host metrics (1/2 score; Total 3, Answered 2, Right 1, Wrong 1, Unanswered 1) & Guest metrics (3/3 score)
+	for _, want := range []string{"Member Results Summary", "Total Q", "Answered", "Right", "Wrong", "Unanswered", "1/2", "3/3", `value="2"`, `value="3"`, `value="4"`} {
+		if !strings.Contains(akBody, want) {
+			t.Fatalf("expected %q in reveal matrix after Apply & Grade, got:\n%s", want, akBody)
+		}
+	}
+}

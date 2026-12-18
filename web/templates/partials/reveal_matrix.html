@@ -8,15 +8,94 @@
   <span class="badge badge-success">Round {{.Room.RoundNumber}}</span>
 </div>
 
-<div style="display:flex; flex-wrap:wrap; gap:0.45rem; margin-bottom:0.85rem;">
-  {{range .RevealScores}}
-  <span class="badge tabular">
-    <strong>{{.DisplayName}}:</strong>
-    {{if gt .Graded 0}}{{.Correct}}/{{.Graded}}{{else}}Pending key{{end}}
-  </span>
-  {{end}}
+<div class="panel-subtle" style="margin-bottom:0.85rem; padding:0.65rem;">
+  <div style="font-size:0.84rem; font-weight:600; margin-bottom:0.4rem;">Member Results Summary</div>
+  <div class="table-scroll">
+    <table class="matrix" style="font-size:0.84rem;">
+      <thead>
+        <tr>
+          <th>Member</th>
+          <th>Total Q</th>
+          <th>Answered</th>
+          <th>Right</th>
+          <th>Wrong</th>
+          <th>Unanswered</th>
+          <th>Score</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .RevealScores}}
+        <tr>
+          <td>
+            <strong>{{.DisplayName}}</strong>
+            {{if eq .Role "host"}}<span class="badge badge-accent" style="font-size:0.72rem; margin-left:0.25rem;">Host</span>{{end}}
+          </td>
+          <td class="tabular">{{.TotalQuestions}}</td>
+          <td class="tabular">{{.Answered}}</td>
+          <td class="tabular" style="color:var(--success); font-weight:600;">{{.Right}}</td>
+          <td class="tabular" style="color:var(--danger); font-weight:600;">{{.Wrong}}</td>
+          <td class="tabular muted">{{.Unanswered}}</td>
+          <td class="tabular">
+            {{if gt .Graded 0}}<strong>{{.Correct}}/{{.Graded}}</strong>{{else}}<span class="muted">Pending key</span>{{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
 </div>
 
+{{if and .IsHost (ne .Room.Mode "test")}}
+<form id="end-answer-key-form" hx-post="/r/{{.Room.Code}}/answer-key" hx-target="#answer-sheet-pane" hx-swap="innerHTML" style="margin-bottom:0.85rem;">
+  <div class="table-scroll" style="margin-bottom:0.85rem;">
+    <table class="matrix">
+      <thead>
+        <tr>
+          <th>Q</th>
+          <th>Official</th>
+          {{range .Admitted}}<th>{{.DisplayName}}</th>{{end}}
+        </tr>
+      </thead>
+      <tbody>
+        {{range $row := .RevealRows}}
+        <tr>
+          <td class="tabular"><strong>{{$row.Label}}</strong></td>
+          <td>
+            <input type="text" name="key_{{$row.QuestionKey}}" value="{{$row.OfficialAnswer}}" placeholder="—" style="min-width:68px; padding:0.25rem 0.45rem; font-size:0.84rem;">
+          </td>
+          {{range $cell := $row.Cells}}
+          <td class="{{if $cell.HasGrade}}{{if $cell.IsCorrect}}cell-correct{{else}}cell-wrong{{end}}{{end}}">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem;">
+              <span>{{if $cell.Value}}{{$cell.Value}}{{else}}<span class="muted">—</span>{{end}}</span>
+              <span class="btn-row" style="gap:0.2rem;">
+                <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
+                  hx-post="/r/{{$.Room.Code}}/grade"
+                  hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"1"}'
+                  hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Right">✓</button>
+                <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
+                  hx-post="/r/{{$.Room.Code}}/grade"
+                  hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"0"}'
+                  hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Wrong">✕</button>
+              </span>
+            </div>
+          </td>
+          {{end}}
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel-subtle">
+    <h3 style="margin-top:0; font-size:0.95rem;">Enter Official Answers (Optional)</h3>
+    <p class="muted" style="font-size:0.82rem; margin-bottom:0.5rem;">Fill inline above OR paste a quick key (e.g. <code>1:2, 2:4, 3:1</code> or <code>2, 4, 1</code>) from the back of the PDF to auto-grade everyone.</p>
+    <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
+      <input type="text" name="answer_key" placeholder="Optional quick paste: 1:2, 2:4..." style="flex:1; min-width:160px;">
+      <button type="submit" class="btn btn-primary btn-sm">Apply &amp; Grade</button>
+    </div>
+  </div>
+</form>
+{{else}}
 <div class="table-scroll" style="margin-bottom:1rem;">
   <table class="matrix">
     <thead>
@@ -31,28 +110,12 @@
       <tr>
         <td class="tabular"><strong>{{$row.Label}}</strong></td>
         <td>
-          {{if and $.IsHost (ne $.Room.Mode "test")}}
-            <input type="text" form="end-answer-key-form" name="key_{{$row.QuestionKey}}" value="{{$row.OfficialAnswer}}" placeholder="—" style="min-width:68px; padding:0.25rem 0.45rem; font-size:0.84rem;">
-          {{else}}
-            {{if $row.OfficialAnswer}}<strong>{{$row.OfficialAnswer}}</strong>{{else}}<span class="muted">—</span>{{end}}
-          {{end}}
+          {{if $row.OfficialAnswer}}<strong>{{$row.OfficialAnswer}}</strong>{{else}}<span class="muted">—</span>{{end}}
         </td>
         {{range $cell := $row.Cells}}
         <td class="{{if $cell.HasGrade}}{{if $cell.IsCorrect}}cell-correct{{else}}cell-wrong{{end}}{{end}}">
           <div style="display:flex; align-items:center; justify-content:space-between; gap:0.35rem;">
             <span>{{if $cell.Value}}{{$cell.Value}}{{else}}<span class="muted">—</span>{{end}}</span>
-            {{if $.IsHost}}
-            <span class="btn-row" style="gap:0.2rem;">
-              <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
-                hx-post="/r/{{$.Room.Code}}/grade"
-                hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"1"}'
-                hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Right">✓</button>
-              <button type="button" class="btn btn-ghost btn-sm" style="padding:0.05rem 0.3rem; font-size:0.72rem;"
-                hx-post="/r/{{$.Room.Code}}/grade"
-                hx-vals='{"participant_id":"{{$cell.ParticipantID}}","q_key":"{{$row.QuestionKey}}","correct":"0"}'
-                hx-target="#answer-sheet-pane" hx-swap="innerHTML" title="Mark Wrong">✕</button>
-            </span>
-            {{end}}
           </div>
         </td>
         {{end}}
@@ -61,16 +124,6 @@
     </tbody>
   </table>
 </div>
-
-{{if and .IsHost (ne .Room.Mode "test")}}
-<form id="end-answer-key-form" hx-post="/r/{{.Room.Code}}/answer-key" hx-target="#answer-sheet-pane" hx-swap="innerHTML" class="panel-subtle" style="margin-bottom:0.85rem;">
-  <h3 style="margin-top:0; font-size:0.95rem;">Enter Official Answers (Optional)</h3>
-  <p class="muted" style="font-size:0.82rem; margin-bottom:0.5rem;">Fill inline above OR paste a quick key (e.g. <code>1:2, 2:4, 3:1</code> or <code>2, 4, 1</code>) from the back of the PDF to auto-grade everyone.</p>
-  <div style="display:flex; gap:0.45rem; flex-wrap:wrap;">
-    <input type="text" name="answer_key" placeholder="Optional quick paste: 1:2, 2:4..." style="flex:1; min-width:160px;">
-    <button type="submit" class="btn btn-primary btn-sm">Apply &amp; Grade</button>
-  </div>
-</form>
 {{end}}
 
 {{if .IsHost}}

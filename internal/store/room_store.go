@@ -688,7 +688,7 @@ func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, rou
 	rows.Close()
 	for _, it := range items {
 		var gradeVal any = nil
-		if official != "" {
+		if official != "" && strings.TrimSpace(it.val) != "" {
 			hasKey, correct := models.GradeSheetSubmission(sq, official, it.val)
 			if hasKey {
 				if correct {
@@ -932,7 +932,7 @@ func gradeRoundTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, m
 	for _, it := range items {
 		var gradeVal any = nil
 		if mode == "test" {
-			if q, ok := qLookup[it.qKey]; ok {
+			if q, ok := qLookup[it.qKey]; ok && strings.TrimSpace(it.val) != "" {
 				correct, _ := models.GradeAnswer(q, it.val)
 				if correct {
 					gradeVal = 1
@@ -942,7 +942,7 @@ func gradeRoundTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, m
 			}
 		} else {
 			official := sheet.AnswerKey[it.qKey]
-			if sq, ok := sheetLookup[it.qKey]; ok && strings.TrimSpace(official) != "" {
+			if sq, ok := sheetLookup[it.qKey]; ok && strings.TrimSpace(official) != "" && strings.TrimSpace(it.val) != "" {
 				hasKey, correct := models.GradeSheetSubmission(sq, official, it.val)
 				if hasKey {
 					if correct {

@@ -152,6 +152,31 @@
   </details>
   {{end}}
 
+  {{if and .PerQScores (or .ActiveQRevealed .PerQRevealedRows)}}
+  <details style="margin-top:0.75rem;" open>
+    <summary style="font-size:0.86rem;">Member Progress &amp; Score Summary</summary>
+    <div class="table-scroll" style="margin-top:0.5rem;">
+      <table class="matrix" style="font-size:0.82rem;">
+        <thead>
+          <tr><th>Member</th><th>Total</th><th>Answered</th><th>Right</th><th>Wrong</th><th>Left</th></tr>
+        </thead>
+        <tbody>
+          {{range .PerQScores}}
+          <tr>
+            <td><strong>{{.DisplayName}}</strong>{{if eq .Role "host"}} <span class="muted">(Host)</span>{{end}}</td>
+            <td class="tabular">{{.TotalQuestions}}</td>
+            <td class="tabular">{{.Answered}}</td>
+            <td class="tabular" style="color:var(--success); font-weight:600;">{{.Right}}</td>
+            <td class="tabular" style="color:var(--danger); font-weight:600;">{{.Wrong}}</td>
+            <td class="tabular muted">{{.Unanswered}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {{end}}
+
 {{else}}
   <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
     <h2 style="margin:0;">Your Answer Sheet</h2>

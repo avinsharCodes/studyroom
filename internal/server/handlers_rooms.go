@@ -685,15 +685,32 @@ func (s *Server) handleApplyAnswerKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := make(map[string]string)
-	if raw := strings.TrimSpace(r.FormValue("answer_key")); raw != "" {
-		for k, v := range models.ParseQuickAnswerKey(raw) {
-			key[k] = v
-		}
-	}
 	for k, vals := range r.PostForm {
 		if strings.HasPrefix(k, "key_") && len(vals) > 0 {
 			qKey := strings.TrimPrefix(k, "key_")
 			key[qKey] = strings.TrimSpace(vals[0])
+		}
+	}
+	if raw := strings.TrimSpace(r.FormValue("answer_key")); raw != "" {
+		if !strings.ContainsAny(raw, ":=") && len(room.Sheet.Questions) > 0 {
+			normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+			var toks []string
+			for _, line := range strings.Split(normalized, "\n") {
+				for _, part := range strings.Split(line, ",") {
+					if tok := strings.TrimSpace(part); tok != "" {
+						toks = append(toks, tok)
+					}
+				}
+			}
+			for i, tok := range toks {
+				if i < len(room.Sheet.Questions) {
+					key[room.Sheet.Questions[i].Key] = tok
+				}
+			}
+		} else {
+			for k, v := range models.ParseQuickAnswerKey(raw) {
+				key[k] = v
+			}
 		}
 	}
 	if err := s.rooms.ApplySheetAnswerKey(r.Context(), room.Code, room.RoundNumber, key); err != nil {
@@ -1158,10 +1175,16 @@ type RevealCell struct {
 }
 
 type RevealScore struct {
-	ParticipantID string
-	DisplayName   string
-	Correct       int
-	Graded        int
+	ParticipantID  string
+	DisplayName    string
+	Role           string
+	TotalQuestions int
+	Answered       int
+	Right          int
+	Wrong          int
+	Unanswered     int
+	Correct        int
+	Graded         int
 }
 
 func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewer store.ParticipantRecord) (map[string]any, error) {
@@ -1401,10 +1424,16 @@ func buildRevealMatrix(room store.RoomRecord, admitted []store.ParticipantRecord
 		}
 	}
 
+	totalQ := len(items)
 	scoreMap := make(map[string]*RevealScore)
 	var scores []RevealScore
 	for _, p := range admitted {
-		sc := &RevealScore{ParticipantID: p.ID, DisplayName: p.DisplayName}
+		sc := &RevealScore{
+			ParticipantID:  p.ID,
+			DisplayName:    p.DisplayName,
+			Role:           p.Role,
+			TotalQuestions: totalQ,
+		}
 		scoreMap[p.ID] = sc
 	}
 
@@ -1419,13 +1448,20 @@ func buildRevealMatrix(room store.RoomRecord, admitted []store.ParticipantRecord
 			sub, ok := subMap[p.ID+"|"+it.key]
 			cell := RevealCell{ParticipantID: p.ID}
 			if ok {
-				cell.Value = sub.AnswerValue
-				if sub.IsCorrect != nil {
-					cell.HasGrade = true
-					cell.IsCorrect = *sub.IsCorrect
-					scoreMap[p.ID].Graded++
-					if *sub.IsCorrect {
-						scoreMap[p.ID].Correct++
+				val := strings.TrimSpace(sub.AnswerValue)
+				cell.Value = val
+				if val != "" {
+					scoreMap[p.ID].Answered++
+					if sub.IsCorrect != nil {
+						cell.HasGrade = true
+						cell.IsCorrect = *sub.IsCorrect
+						scoreMap[p.ID].Graded++
+						if *sub.IsCorrect {
+							scoreMap[p.ID].Right++
+							scoreMap[p.ID].Correct++
+						} else {
+							scoreMap[p.ID].Wrong++
+						}
 					}
 				}
 			}
@@ -1434,7 +1470,12 @@ func buildRevealMatrix(room store.RoomRecord, admitted []store.ParticipantRecord
 		rows = append(rows, row)
 	}
 	for _, p := range admitted {
-		scores = append(scores, *scoreMap[p.ID])
+		sc := scoreMap[p.ID]
+		sc.Unanswered = totalQ - sc.Answered
+		if sc.Unanswered < 0 {
+			sc.Unanswered = 0
+		}
+		scores = append(scores, *sc)
 	}
 	return rows, scores
 }

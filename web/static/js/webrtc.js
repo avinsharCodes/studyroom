@@ -14,8 +14,16 @@
   var viewerPeer = null; // viewer -> presenter RTCPeerConnection
 
   var videoEl = document.getElementById("screen-video");
+  var wrapEl = document.getElementById("screen-video-wrap");
   var placeholderEl = document.getElementById("screen-placeholder");
   var statusBadge = document.getElementById("ws-status");
+
+  function syncStageMode() {
+    if (!wrapEl) return;
+    var hasDocs = !!document.getElementById("doc-stage-wrap");
+    var hasVideo = !!(localStream || (videoEl && videoEl.style.display !== "none"));
+    wrapEl.style.display = hasDocs && !hasVideo ? "none" : "";
+  }
 
   function syncShareButtons() {
     var startBtn = document.getElementById("btn-share-start");
@@ -55,6 +63,7 @@
     videoEl.srcObject = stream;
     videoEl.style.display = "block";
     if (placeholderEl) placeholderEl.style.display = "none";
+    syncStageMode();
   }
 
   function clearStream() {
@@ -63,6 +72,7 @@
       videoEl.style.display = "none";
     }
     if (placeholderEl) placeholderEl.style.display = "block";
+    syncStageMode();
   }
 
   function closePresenterPeers() {
@@ -231,6 +241,7 @@
     } else {
       syncShareButtons();
     }
+    syncStageMode();
   });
 
   // Room header countdown timer
@@ -248,5 +259,6 @@
     timerEl.textContent = String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
   }, 500);
 
+  syncStageMode();
   connectWS();
 })();

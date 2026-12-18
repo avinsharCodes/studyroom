@@ -52,18 +52,34 @@
           <button type="button" id="btn-share-start" class="btn btn-primary btn-sm">Share Screen</button>
           <button type="button" id="btn-share-stop" class="btn btn-danger btn-sm" style="display:none;">Stop Sharing</button>
           {{end}}
+          {{if .IsHost}}
+          <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:inline-flex; align-items:center; margin:0;">
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer; margin:0;" title="Upload PDF, images, or Markdown for independent member viewing">
+              Upload PDF / Image / MD
+              <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" hidden onchange="this.form.requestSubmit()">
+            </label>
+          </form>
+          {{end}}
           <button type="button" id="btn-screen-zoom" class="btn btn-ghost btn-sm">Fit / Fill</button>
           <button type="button" id="btn-screen-fullscreen" class="btn btn-ghost btn-sm">Fullscreen</button>
         </div>
       </div>
 
-      <div id="screen-video-wrap" class="screen-video-wrap">
+      <div id="screen-video-wrap" class="screen-video-wrap"{{if .HasDocs}} style="display:none;"{{end}}>
         <video id="screen-video" autoplay playsinline style="display:none;"></video>
         <div id="screen-placeholder" class="screen-placeholder">
-          {{if .IsPresenter}}
+          {{if .IsHost}}
+            <p style="margin:0 0 0.75rem;">Click <strong>Share Screen</strong> above to broadcast live — or upload a PDF, Images, or <code>.md</code> file so each member can flip pages independently on a protected canvas.</p>
+            <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:inline-flex; justify-content:center;">
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                Upload PDF / Images / .md
+                <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" hidden onchange="this.form.requestSubmit()">
+              </label>
+            </form>
+          {{else if .IsPresenter}}
             Click <strong>Share Screen</strong> above to show a textbook, PDF, or browser tab to your group.
           {{else}}
-            Waiting for the presenter to share their screen (or use Structured Test Mode below).
+            Waiting for the presenter to share their screen or upload study material.
           {{end}}
         </div>
       </div>

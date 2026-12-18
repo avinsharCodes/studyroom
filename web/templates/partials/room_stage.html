@@ -6,6 +6,14 @@
   <button type="button" id="btn-share-start" class="btn btn-primary btn-sm">Share Screen</button>
   <button type="button" id="btn-share-stop" class="btn btn-danger btn-sm" style="display:none;">Stop Sharing</button>
   {{end}}
+  {{if .IsHost}}
+  <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:inline-flex; align-items:center; margin:0;">
+    <label class="btn btn-secondary btn-sm" style="cursor:pointer; margin:0;" title="Upload PDF, images, or Markdown for independent member viewing">
+      Upload PDF / Image / MD
+      <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" hidden onchange="this.form.requestSubmit()">
+    </label>
+  </form>
+  {{end}}
   <button type="button" id="btn-screen-zoom" class="btn btn-ghost btn-sm">Fit / Fill</button>
   <button type="button" id="btn-screen-fullscreen" class="btn btn-ghost btn-sm">Fullscreen</button>
 </div>
