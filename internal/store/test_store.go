@@ -51,11 +51,11 @@ type SoloAttempt struct {
 }
 
 type TestStore struct {
-	db *sql.DB
+	db sqlWrap
 }
 
 func NewTestStore(conn *sql.DB) *TestStore {
-	return &TestStore{db: conn}
+	return &TestStore{db: wrapDB(conn)}
 }
 
 func (s *TestStore) Create(ctx context.Context, customID string, def models.TestDefinition, editTokenHash string, isPublic bool) (TestRecord, error) {
@@ -76,7 +76,7 @@ func (s *TestStore) Create(ctx context.Context, customID string, def models.Test
 	if isPublic {
 		pubInt = 1
 	}
-	_, err = s.db.ExecContext(
+	_, err = s.db.exec(
 		ctx,
 		`INSERT INTO tests (id, title, subject, description, schema_version, definition_json, edit_token_hash, is_public, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -103,7 +103,7 @@ func (s *TestStore) GetByID(ctx context.Context, id string) (TestRecord, error) 
 	var rec TestRecord
 	var defJSON string
 	var pubInt int
-	err := s.db.QueryRowContext(
+	err := s.db.row(
 		ctx,
 		`SELECT id, title, subject, description, schema_version, definition_json, edit_token_hash, is_public, created_at, updated_at
 		 FROM tests WHERE id = ?`,
@@ -131,7 +131,7 @@ func (s *TestStore) Update(ctx context.Context, id string, def models.TestDefini
 	if isPublic {
 		pubInt = 1
 	}
-	res, err := s.db.ExecContext(
+	res, err := s.db.exec(
 		ctx,
 		`UPDATE tests SET title=?, subject=?, description=?, schema_version=?, definition_json=?, is_public=?, updated_at=? WHERE id=?`,
 		def.Title, def.Subject, def.Description, def.SchemaVersion, string(rawJSON), pubInt, time.Now().UTC(), id,
@@ -152,7 +152,7 @@ func (s *TestStore) ListPublic(ctx context.Context, query string) ([]TestSummary
 	var args []any
 	if q != "" {
 		like := "%" + q + "%"
-		sqlStr += ` AND (title LIKE ? OR subject LIKE ? OR description LIKE ?)`
+		sqlStr += ` AND (LOWER(title) LIKE LOWER(?) OR LOWER(subject) LIKE LOWER(?) OR LOWER(description) LIKE LOWER(?))`
 		args = append(args, like, like, like)
 	}
 	sqlStr += ` ORDER BY created_at DESC LIMIT 100`
@@ -177,7 +177,7 @@ func (s *TestStore) ListByIDs(ctx context.Context, ids []string) ([]TestSummary,
 }
 
 func (s *TestStore) scanSummaries(ctx context.Context, sqlStr string, args ...any) ([]TestSummary, error) {
-	rows, err := s.db.QueryContext(ctx, sqlStr, args...)
+	rows, err := s.db.query(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +217,7 @@ func (s *TestStore) SaveSoloAttempt(ctx context.Context, a SoloAttempt) error {
 	if a.CompletedAt.IsZero() {
 		a.CompletedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(
+	_, err := s.db.exec(
 		ctx,
 		`INSERT INTO solo_attempts (id, test_id, taker_name, answers_json, score, max_score, started_at, completed_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

@@ -81,11 +81,11 @@ type RoundSummary struct {
 }
 
 type RoomStore struct {
-	db *sql.DB
+	db sqlWrap
 }
 
 func NewRoomStore(conn *sql.DB) *RoomStore {
-	return &RoomStore{db: conn}
+	return &RoomStore{db: wrapDB(conn)}
 }
 
 func (s *RoomStore) CreateRoom(ctx context.Context, in CreateRoomInput) (RoomRecord, ParticipantRecord, error) {
@@ -124,14 +124,14 @@ func (s *RoomStore) CreateRoom(ctx context.Context, in CreateRoomInput) (RoomRec
 		testIDArg = strings.TrimSpace(in.ActiveTestID)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return RoomRecord{}, ParticipantRecord{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	pinHash := models.HashPIN(code, in.PIN)
-	_, err = tx.ExecContext(
+	_, err = tx.exec(
 		ctx,
 		`INSERT INTO rooms (code, title, mode, phase, pin_hash, host_token_hash, auto_admit, presenter_participant_id, active_test_id, active_section_index, sheet_config_json, timer_ends_at, round_number, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?)`,
@@ -141,7 +141,7 @@ func (s *RoomStore) CreateRoom(ctx context.Context, in CreateRoomInput) (RoomRec
 		return RoomRecord{}, ParticipantRecord{}, fmt.Errorf("insert room: %w", err)
 	}
 
-	_, err = tx.ExecContext(
+	_, err = tx.exec(
 		ctx,
 		`INSERT INTO room_participants (id, room_code, display_name, role, status, session_token_hash, last_seen_at, created_at)
 		 VALUES (?, ?, ?, 'host', 'admitted', ?, ?, ?)`,
@@ -151,7 +151,7 @@ func (s *RoomStore) CreateRoom(ctx context.Context, in CreateRoomInput) (RoomRec
 		return RoomRecord{}, ParticipantRecord{}, fmt.Errorf("insert host participant: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(); err != nil {
 		return RoomRecord{}, ParticipantRecord{}, err
 	}
 
@@ -188,7 +188,7 @@ func (s *RoomStore) GetRoom(ctx context.Context, code string) (RoomRecord, error
 	var activeTest sql.NullString
 	var sheetJSON, docsJSON string
 	var timer, closedAt sql.NullTime
-	err := s.db.QueryRowContext(
+	err := s.db.row(
 		ctx,
 		`SELECT code, title, mode, phase, pin_hash, host_token_hash, auto_admit, presenter_participant_id, active_test_id, active_section_index, sheet_config_json, doc_files_json, timer_ends_at, is_closed, closed_at, round_number, created_at
 		 FROM rooms WHERE code = ?`,
@@ -231,13 +231,13 @@ func (s *RoomStore) SetRoomDocs(ctx context.Context, roomCode string, docs []mod
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE rooms SET doc_files_json = ? WHERE code = ?`, string(raw), strings.ToUpper(strings.TrimSpace(roomCode)))
+	_, err = s.db.exec(ctx, `UPDATE rooms SET doc_files_json = ? WHERE code = ?`, string(raw), strings.ToUpper(strings.TrimSpace(roomCode)))
 	return err
 }
 
 // ListRoomsWithDocs returns rooms that still have uploaded file references.
 func (s *RoomStore) ListRoomsWithDocs(ctx context.Context) ([]RoomRecord, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT code, is_closed, closed_at, created_at, doc_files_json
 		 FROM rooms WHERE doc_files_json != '' AND doc_files_json != '[]'`,
@@ -268,7 +268,7 @@ func (s *RoomStore) ListRoomsWithDocs(ctx context.Context) ([]RoomRecord, error)
 
 // ListOpenRooms returns all rooms that are still open along with creation time and docs.
 func (s *RoomStore) ListOpenRooms(ctx context.Context) ([]RoomRecord, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT code, title, created_at, doc_files_json
 		 FROM rooms WHERE is_closed = 0`,
@@ -294,7 +294,7 @@ func (s *RoomStore) ListOpenRooms(ctx context.Context) ([]RoomRecord, error) {
 
 func (s *RoomStore) CloseRoom(ctx context.Context, roomCode string) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(
+	res, err := s.db.exec(
 		ctx,
 		`UPDATE rooms SET is_closed = 1, closed_at = ?, timer_ends_at = NULL WHERE code = ?`,
 		now, strings.ToUpper(strings.TrimSpace(roomCode)),
@@ -319,7 +319,7 @@ func (s *RoomStore) CreateOrRefreshParticipant(ctx context.Context, roomCode, na
 		if existing.Status == "denied" || existing.Status == "kicked" {
 			return existing, nil
 		}
-		_, err = s.db.ExecContext(ctx, `UPDATE room_participants SET display_name=?, last_seen_at=? WHERE id=?`, strings.TrimSpace(name), now, existing.ID)
+		_, err = s.db.exec(ctx, `UPDATE room_participants SET display_name=?, last_seen_at=? WHERE id=?`, strings.TrimSpace(name), now, existing.ID)
 		if err != nil {
 			return ParticipantRecord{}, err
 		}
@@ -332,7 +332,7 @@ func (s *RoomStore) CreateOrRefreshParticipant(ctx context.Context, roomCode, na
 	if err != nil {
 		return ParticipantRecord{}, err
 	}
-	_, err = s.db.ExecContext(
+	_, err = s.db.exec(
 		ctx,
 		`INSERT INTO room_participants (id, room_code, display_name, role, status, session_token_hash, last_seen_at, created_at)
 		 VALUES (?, ?, ?, 'member', ?, ?, ?, ?)`,
@@ -355,7 +355,7 @@ func (s *RoomStore) CreateOrRefreshParticipant(ctx context.Context, roomCode, na
 
 func (s *RoomStore) GetParticipantBySession(ctx context.Context, roomCode, sessionHash string) (ParticipantRecord, error) {
 	var p ParticipantRecord
-	err := s.db.QueryRowContext(
+	err := s.db.row(
 		ctx,
 		`SELECT id, room_code, display_name, role, status, session_token_hash, last_seen_at, created_at
 		 FROM room_participants WHERE room_code = ? AND session_token_hash = ?`,
@@ -369,7 +369,7 @@ func (s *RoomStore) GetParticipantBySession(ctx context.Context, roomCode, sessi
 
 func (s *RoomStore) GetHostParticipant(ctx context.Context, roomCode string) (ParticipantRecord, error) {
 	var p ParticipantRecord
-	err := s.db.QueryRowContext(
+	err := s.db.row(
 		ctx,
 		`SELECT id, room_code, display_name, role, status, session_token_hash, last_seen_at, created_at
 		 FROM room_participants WHERE room_code = ? AND role = 'host' LIMIT 1`,
@@ -382,7 +382,7 @@ func (s *RoomStore) GetHostParticipant(ctx context.Context, roomCode string) (Pa
 }
 
 func (s *RoomStore) ListParticipants(ctx context.Context, roomCode string) ([]ParticipantRecord, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT id, room_code, display_name, role, status, session_token_hash, last_seen_at, created_at
 		 FROM room_participants WHERE room_code = ? ORDER BY created_at ASC`,
@@ -404,7 +404,7 @@ func (s *RoomStore) ListParticipants(ctx context.Context, roomCode string) ([]Pa
 }
 
 func (s *RoomStore) SetParticipantStatus(ctx context.Context, roomCode, participantID, status string) error {
-	res, err := s.db.ExecContext(
+	res, err := s.db.exec(
 		ctx,
 		`UPDATE room_participants SET status = ?, last_seen_at = ? WHERE room_code = ? AND id = ? AND role != 'host'`,
 		status, time.Now().UTC(), strings.ToUpper(roomCode), participantID,
@@ -420,7 +420,7 @@ func (s *RoomStore) SetParticipantStatus(ctx context.Context, roomCode, particip
 }
 
 func (s *RoomStore) SetPresenter(ctx context.Context, roomCode, participantID string) error {
-	_, err := s.db.ExecContext(
+	_, err := s.db.exec(
 		ctx,
 		`UPDATE rooms SET presenter_participant_id = ? WHERE code = ?`,
 		participantID, strings.ToUpper(roomCode),
@@ -433,7 +433,7 @@ func (s *RoomStore) SetAutoAdmit(ctx context.Context, roomCode string, autoAdmit
 	if autoAdmit {
 		val = 1
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE rooms SET auto_admit = ? WHERE code = ?`, val, strings.ToUpper(roomCode))
+	_, err := s.db.exec(ctx, `UPDATE rooms SET auto_admit = ? WHERE code = ?`, val, strings.ToUpper(roomCode))
 	return err
 }
 
@@ -443,14 +443,14 @@ func (s *RoomStore) UpdateSheetConfig(ctx context.Context, roomCode string, shee
 		return err
 	}
 	if setActive {
-		_, err = s.db.ExecContext(
+		_, err = s.db.exec(
 			ctx,
 			`UPDATE rooms SET mode = 'screen', phase = 'active', active_test_id = NULL, sheet_config_json = ?, timer_ends_at = ? WHERE code = ?`,
 			string(sheetJSON), timerEnds, strings.ToUpper(roomCode),
 		)
 		return err
 	}
-	_, err = s.db.ExecContext(
+	_, err = s.db.exec(
 		ctx,
 		`UPDATE rooms SET sheet_config_json = ?, timer_ends_at = ? WHERE code = ?`,
 		string(sheetJSON), timerEnds, strings.ToUpper(roomCode),
@@ -460,7 +460,7 @@ func (s *RoomStore) UpdateSheetConfig(ctx context.Context, roomCode string, shee
 
 // SetTimer updates or clears timer_ends_at for a room.
 func (s *RoomStore) SetTimer(ctx context.Context, roomCode string, endsAt *time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE rooms SET timer_ends_at = ? WHERE code = ?`, endsAt, strings.ToUpper(strings.TrimSpace(roomCode)))
+	_, err := s.db.exec(ctx, `UPDATE rooms SET timer_ends_at = ? WHERE code = ?`, endsAt, strings.ToUpper(strings.TrimSpace(roomCode)))
 	return err
 }
 
@@ -470,7 +470,7 @@ func (s *RoomStore) StartTestRound(ctx context.Context, roomCode, testID string,
 		t := time.Now().UTC().Add(time.Duration(sectionDurationSec) * time.Second)
 		timerEnds = &t
 	}
-	_, err := s.db.ExecContext(
+	_, err := s.db.exec(
 		ctx,
 		`UPDATE rooms SET mode = 'test', phase = 'active', active_test_id = ?, active_section_index = 0, timer_ends_at = ? WHERE code = ?`,
 		testID, timerEnds, strings.ToUpper(roomCode),
@@ -492,7 +492,7 @@ func (s *RoomStore) StartNextRound(ctx context.Context, roomCode, mode, testID s
 	if strings.TrimSpace(testID) != "" {
 		testArg = strings.TrimSpace(testID)
 	}
-	_, err = s.db.ExecContext(
+	_, err = s.db.exec(
 		ctx,
 		`UPDATE rooms SET mode = ?, phase = 'active', active_test_id = ?, active_section_index = 0, sheet_config_json = ?, timer_ends_at = ?, round_number = round_number + 1 WHERE code = ?`,
 		mode, testArg, string(sheetJSON), timerEnds, strings.ToUpper(roomCode),
@@ -507,7 +507,7 @@ func (s *RoomStore) UpsertAnswer(ctx context.Context, roomCode string, round int
 	trimmed := strings.TrimSpace(value)
 	if lockOnSelect {
 		var existing string
-		err := s.db.QueryRowContext(
+		err := s.db.row(
 			ctx,
 			`SELECT answer_value FROM room_submissions WHERE room_code = ? AND round_number = ? AND participant_id = ? AND question_key = ?`,
 			code, round, participantID, qKey,
@@ -527,19 +527,19 @@ func (s *RoomStore) UpsertAnswer(ctx context.Context, roomCode string, round int
 	if lock {
 		lockInt = 1
 	}
-	_, err = s.db.ExecContext(
+	_, err = s.db.exec(
 		ctx,
 		`INSERT INTO room_submissions (id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(room_code, round_number, participant_id, question_key)
-		 DO UPDATE SET answer_value = excluded.answer_value, is_marked_submitted = MAX(room_submissions.is_marked_submitted, excluded.is_marked_submitted), updated_at = excluded.updated_at`,
+		 DO UPDATE SET answer_value = excluded.answer_value, is_marked_submitted = CASE WHEN excluded.is_marked_submitted > room_submissions.is_marked_submitted THEN excluded.is_marked_submitted ELSE room_submissions.is_marked_submitted END, updated_at = excluded.updated_at`,
 		id, code, round, participantID, qKey, trimmed, lockInt, time.Now().UTC(),
 	)
 	return err
 }
 
 func (s *RoomStore) MarkParticipantSubmitted(ctx context.Context, roomCode string, round int, participantID string) error {
-	_, err := s.db.ExecContext(
+	_, err := s.db.exec(
 		ctx,
 		`UPDATE room_submissions SET is_marked_submitted = 1, updated_at = ? WHERE room_code = ? AND round_number = ? AND participant_id = ?`,
 		time.Now().UTC(), strings.ToUpper(roomCode), round, participantID,
@@ -556,7 +556,7 @@ func (s *RoomStore) GetVisibleAnswers(ctx context.Context, roomCode string, roun
 func (s *RoomStore) GetVisibleAnswersForRound(ctx context.Context, roomCode string, round int, viewerID, phase string, sheet models.SheetConfig) ([]SubmissionRecord, error) {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
 	if phase == "revealed" {
-		rows, err := s.db.QueryContext(
+		rows, err := s.db.query(
 			ctx,
 			`SELECT id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, is_correct, updated_at
 			 FROM room_submissions WHERE room_code = ? AND round_number = ?`,
@@ -569,7 +569,7 @@ func (s *RoomStore) GetVisibleAnswersForRound(ctx context.Context, roomCode stri
 		return scanSubmissions(rows)
 	}
 
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, is_correct, updated_at
 		 FROM room_submissions WHERE room_code = ? AND round_number = ?`,
@@ -595,15 +595,15 @@ func (s *RoomStore) GetVisibleAnswersForRound(ctx context.Context, roomCode stri
 
 func (s *RoomStore) RevealQuestion(ctx context.Context, roomCode string, qKey string) error {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	var sheetJSON string
 	var round int
-	if err := tx.QueryRowContext(ctx, `SELECT round_number, sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&round, &sheetJSON); err != nil {
+	if err := tx.row(ctx, `SELECT round_number, sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&round, &sheetJSON); err != nil {
 		return err
 	}
 	var sheet models.SheetConfig
@@ -618,7 +618,7 @@ func (s *RoomStore) RevealQuestion(ctx context.Context, roomCode string, qKey st
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+	if _, err := tx.exec(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
 		return err
 	}
 	if strings.TrimSpace(sheet.AnswerKey[qKey]) != "" {
@@ -626,19 +626,19 @@ func (s *RoomStore) RevealQuestion(ctx context.Context, roomCode string, qKey st
 			return err
 		}
 	}
-	return tx.Commit()
+	return tx.commit()
 }
 
 func (s *RoomStore) AdvanceQuestion(ctx context.Context, roomCode string) error {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	var sheetJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
+	if err := tx.row(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
 		return err
 	}
 	var sheet models.SheetConfig
@@ -652,22 +652,22 @@ func (s *RoomStore) AdvanceQuestion(ctx context.Context, roomCode string) error 
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+	if _, err := tx.exec(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return tx.commit()
 }
 
 func (s *RoomStore) ApplyQuestionAnswerKey(ctx context.Context, roomCode string, round int, qKey, official string) error {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	var sheetJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
+	if err := tx.row(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
 		return err
 	}
 	var sheet models.SheetConfig
@@ -687,17 +687,17 @@ func (s *RoomStore) ApplyQuestionAnswerKey(ctx context.Context, roomCode string,
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+	if _, err := tx.exec(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
 		return err
 	}
 	if err := gradeSingleQuestionTx(ctx, tx, code, round, sheet, qKey); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return tx.commit()
 }
 
 func (s *RoomStore) GetQuestionAnsweredMap(ctx context.Context, roomCode string, round int, qKey string) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT participant_id FROM room_submissions WHERE room_code = ? AND round_number = ? AND question_key = ? AND TRIM(answer_value) != ''`,
 		strings.ToUpper(strings.TrimSpace(roomCode)), round, qKey,
@@ -717,7 +717,7 @@ func (s *RoomStore) GetQuestionAnsweredMap(ctx context.Context, roomCode string,
 	return out, rows.Err()
 }
 
-func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, sheet models.SheetConfig, qKey string) error {
+func gradeSingleQuestionTx(ctx context.Context, tx txWrap, roomCode string, round int, sheet models.SheetConfig, qKey string) error {
 	var sq models.SheetQuestion
 	found := false
 	for _, q := range sheet.Questions {
@@ -731,7 +731,7 @@ func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, rou
 		return nil
 	}
 	official := strings.TrimSpace(sheet.AnswerKey[qKey])
-	rows, err := tx.QueryContext(
+	rows, err := tx.query(
 		ctx,
 		`SELECT id, answer_value FROM room_submissions WHERE room_code = ? AND round_number = ? AND question_key = ?`,
 		roomCode, round, qKey,
@@ -762,7 +762,7 @@ func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, rou
 				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE room_submissions SET is_correct = ? WHERE id = ?`, gradeVal, it.id); err != nil {
+		if _, err := tx.exec(ctx, `UPDATE room_submissions SET is_correct = ? WHERE id = ?`, gradeVal, it.id); err != nil {
 			return err
 		}
 	}
@@ -770,7 +770,7 @@ func gradeSingleQuestionTx(ctx context.Context, tx *sql.Tx, roomCode string, rou
 }
 
 func (s *RoomStore) GetSubmissionStatuses(ctx context.Context, roomCode string, round int) (map[string]SubmissionStatus, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT participant_id, SUM(CASE WHEN TRIM(answer_value) != '' THEN 1 ELSE 0 END), MAX(is_marked_submitted)
 		 FROM room_submissions WHERE room_code = ? AND round_number = ? GROUP BY participant_id`,
@@ -795,15 +795,15 @@ func (s *RoomStore) GetSubmissionStatuses(ctx context.Context, roomCode string, 
 
 func (s *RoomStore) RevealRound(ctx context.Context, roomCode string, testDef *models.TestDefinition) error {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	var mode, sheetJSON string
 	var round int
-	if err := tx.QueryRowContext(ctx, `SELECT mode, round_number, sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&mode, &round, &sheetJSON); err != nil {
+	if err := tx.row(ctx, `SELECT mode, round_number, sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&mode, &round, &sheetJSON); err != nil {
 		return err
 	}
 
@@ -814,23 +814,23 @@ func (s *RoomStore) RevealRound(ctx context.Context, roomCode string, testDef *m
 		return err
 	}
 
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET phase = 'revealed', timer_ends_at = NULL WHERE code = ?`, code); err != nil {
+	if _, err := tx.exec(ctx, `UPDATE rooms SET phase = 'revealed', timer_ends_at = NULL WHERE code = ?`, code); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return tx.commit()
 }
 
 // ApplySheetAnswerKey lets the host enter or paste official answers at the end (during revealed phase) and auto-grades all submissions.
 func (s *RoomStore) ApplySheetAnswerKey(ctx context.Context, roomCode string, round int, key map[string]string) error {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	var sheetJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
+	if err := tx.row(ctx, `SELECT sheet_config_json FROM rooms WHERE code = ?`, code).Scan(&sheetJSON); err != nil {
 		return err
 	}
 	var sheet models.SheetConfig
@@ -852,14 +852,14 @@ func (s *RoomStore) ApplySheetAnswerKey(ctx context.Context, roomCode string, ro
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
+	if _, err := tx.exec(ctx, `UPDATE rooms SET sheet_config_json = ? WHERE code = ?`, string(updatedJSON), code); err != nil {
 		return err
 	}
 
 	if err := gradeRoundTx(ctx, tx, code, round, "screen", sheet, nil); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return tx.commit()
 }
 
 func (s *RoomStore) ToggleGrade(ctx context.Context, roomCode string, round int, participantID, qKey string, correct bool) error {
@@ -867,7 +867,7 @@ func (s *RoomStore) ToggleGrade(ctx context.Context, roomCode string, round int,
 	if correct {
 		val = 1
 	}
-	_, err := s.db.ExecContext(
+	_, err := s.db.exec(
 		ctx,
 		`UPDATE room_submissions SET is_correct = ? WHERE room_code = ? AND round_number = ? AND participant_id = ? AND question_key = ?`,
 		val, strings.ToUpper(roomCode), round, participantID, qKey,
@@ -878,11 +878,11 @@ func (s *RoomStore) ToggleGrade(ctx context.Context, roomCode string, round int,
 // AdvanceSectionIfMatch atomically advances active_section_index if round and section match; reveals on final section.
 func (s *RoomStore) AdvanceSectionIfMatch(ctx context.Context, roomCode string, expectedRound, expectedSection, totalSections, nextDurationSec int, testDef *models.TestDefinition) (string, int, bool, error) {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.begin(ctx)
 	if err != nil {
 		return "", 0, false, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = tx.rollback() }()
 
 	if expectedSection+1 < totalSections {
 		nextSec := expectedSection + 1
@@ -891,7 +891,7 @@ func (s *RoomStore) AdvanceSectionIfMatch(ctx context.Context, roomCode string, 
 			t := time.Now().UTC().Add(time.Duration(nextDurationSec) * time.Second)
 			timerEnds = &t
 		}
-		res, err := tx.ExecContext(
+		res, err := tx.exec(
 			ctx,
 			`UPDATE rooms SET active_section_index = ?, timer_ends_at = ? WHERE code = ? AND round_number = ? AND active_section_index = ? AND phase = 'active'`,
 			nextSec, timerEnds, code, expectedRound, expectedSection,
@@ -903,14 +903,14 @@ func (s *RoomStore) AdvanceSectionIfMatch(ctx context.Context, roomCode string, 
 		if n == 0 {
 			return "", 0, false, nil
 		}
-		if err := tx.Commit(); err != nil {
+		if err := tx.commit(); err != nil {
 			return "", 0, false, err
 		}
 		return "active", nextSec, true, nil
 	}
 
 	// Final section completed -> grade and reveal atomically.
-	res, err := tx.ExecContext(
+	res, err := tx.exec(
 		ctx,
 		`UPDATE rooms SET phase = 'revealed', timer_ends_at = NULL WHERE code = ? AND round_number = ? AND active_section_index = ? AND phase = 'active'`,
 		code, expectedRound, expectedSection,
@@ -925,14 +925,14 @@ func (s *RoomStore) AdvanceSectionIfMatch(ctx context.Context, roomCode string, 
 	if err := gradeRoundTx(ctx, tx, code, expectedRound, "test", models.SheetConfig{}, testDef); err != nil {
 		return "", 0, false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := tx.commit(); err != nil {
 		return "", 0, false, err
 	}
 	return "revealed", expectedSection, true, nil
 }
 
 func (s *RoomStore) ListCompletedRounds(ctx context.Context, roomCode string, currentRound int) ([]RoundSummary, error) {
-	rows, err := s.db.QueryContext(
+	rows, err := s.db.query(
 		ctx,
 		`SELECT round_number, COUNT(*), COUNT(DISTINCT participant_id), MAX(updated_at)
 		 FROM room_submissions WHERE room_code = ? AND round_number < ? GROUP BY round_number ORDER BY round_number DESC`,
@@ -945,20 +945,18 @@ func (s *RoomStore) ListCompletedRounds(ctx context.Context, roomCode string, cu
 	var out []RoundSummary
 	for rows.Next() {
 		var rs RoundSummary
-		var ts string
-		if err := rows.Scan(&rs.RoundNumber, &rs.SubmittedAnswers, &rs.Participants, &ts); err != nil {
+		var tsRaw any
+		if err := rows.Scan(&rs.RoundNumber, &rs.SubmittedAnswers, &rs.Participants, &tsRaw); err != nil {
 			return nil, err
 		}
-		if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-			rs.LastUpdated = parsed
-		}
+		rs.LastUpdated = scanTime(tsRaw)
 		out = append(out, rs)
 	}
 	return out, rows.Err()
 }
 
-func gradeRoundTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, mode string, sheet models.SheetConfig, testDef *models.TestDefinition) error {
-	rows, err := tx.QueryContext(
+func gradeRoundTx(ctx context.Context, tx txWrap, roomCode string, round int, mode string, sheet models.SheetConfig, testDef *models.TestDefinition) error {
+	rows, err := tx.query(
 		ctx,
 		`SELECT id, question_key, answer_value FROM room_submissions WHERE room_code = ? AND round_number = ?`,
 		roomCode, round,
@@ -1017,7 +1015,7 @@ func gradeRoundTx(ctx context.Context, tx *sql.Tx, roomCode string, round int, m
 				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE room_submissions SET is_correct = ? WHERE id = ?`, gradeVal, it.id); err != nil {
+		if _, err := tx.exec(ctx, `UPDATE room_submissions SET is_correct = ? WHERE id = ?`, gradeVal, it.id); err != nil {
 			return err
 		}
 	}

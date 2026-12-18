@@ -32,6 +32,8 @@ func (s *Server) registerTestRoutes() {
 	s.mux.HandleFunc("POST /tests/{id}/edit", s.handleTestEditSave)
 	s.mux.HandleFunc("POST /tests/{id}/add-question", s.handleTestAddQuestion)
 	s.mux.HandleFunc("POST /tests/{id}/audio", s.handleTestAudioUpload)
+	s.mux.HandleFunc("POST /tests/{id}/audio/ticket", s.handleAudioTicket)
+	s.mux.HandleFunc("POST /tests/{id}/audio/commit", s.handleAudioCommit)
 	s.mux.HandleFunc("GET /api/tests/{id}/export", s.handleTestExport)
 	s.mux.HandleFunc("GET /t/{id}", s.handleSoloTestPage)
 	s.mux.HandleFunc("POST /t/{id}/submit", s.handleSoloTestSubmit)
@@ -402,9 +404,10 @@ func (s *Server) handleTestAudioUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxAudioUploadBytes)
-	if err := r.ParseMultipartForm(maxAudioUploadBytes); err != nil {
-		http.Error(w, "audio file exceeds 25 MB limit or invalid multipart form", http.StatusBadRequest)
+	maxBytes := s.maxDocBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := r.ParseMultipartForm(maxBytes); err != nil {
+		http.Error(w, fmt.Sprintf("audio file exceeds %d MB limit or invalid multipart form", maxBytes>>20), http.StatusBadRequest)
 		return
 	}
 	file, hdr, err := r.FormFile("audio")
@@ -484,6 +487,125 @@ func (s *Server) handleTestAudioUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Redirect(w, r, fmt.Sprintf("/tests/%s/edit?saved=1", rec.ID), http.StatusSeeOther)
+}
+
+// handleAudioTicket issues an upload ticket for direct browser upload to Vercel Blob (<= 20 MB).
+func (s *Server) handleAudioTicket(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	rec, err := s.tests.GetByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !HasTestEditAccess(r, rec.ID, rec.EditTokenHash) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if s.blob == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"mode": "local"})
+		return
+	}
+	var in struct {
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	maxBytes := s.maxDocBytes()
+	if in.Size <= 0 || in.Size > maxBytes {
+		http.Error(w, fmt.Sprintf("audio must be <= %d MB", maxBytes>>20), http.StatusBadRequest)
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(in.Name))
+	var mime string
+	switch ext {
+	case ".mp3":
+		mime = "audio/mpeg"
+	case ".wav":
+		mime = "audio/wav"
+	case ".m4a":
+		mime = "audio/mp4"
+	case ".ogg":
+		mime = "audio/ogg"
+	default:
+		http.Error(w, "unsupported audio extension", http.StatusBadRequest)
+		return
+	}
+	tok, err := models.RandomToken(12)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	path := "test_audio/" + rec.ID + "/" + tok + ext
+	ticket, err := s.blob.SignTicket(path, maxBytes, []string{mime, "application/octet-stream"}, 5*time.Minute)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":        "blob",
+		"pathname":    path,
+		"ticket":      ticket,
+		"contentType": mime,
+	})
+}
+
+// handleAudioCommit validates a Vercel Blob audio file header and attaches it to a section/question.
+func (s *Server) handleAudioCommit(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	rec, err := s.tests.GetByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil || !HasTestEditAccess(r, rec.ID, rec.EditTokenHash) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if s.blob == nil {
+		http.Error(w, "blob not configured", http.StatusServiceUnavailable)
+		return
+	}
+	var in struct {
+		URL        string `json:"url"`
+		SectionID  string `json:"section_id"`
+		QuestionID string `json:"question_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	head, err := s.blob.FetchHead(r.Context(), in.URL, 512)
+	if err != nil || isDangerousFileHeader(head) {
+		_ = s.blob.DeleteURLs(r.Context(), []string{in.URL})
+		http.Error(w, "invalid uploaded audio file", http.StatusBadRequest)
+		return
+	}
+	secID := strings.TrimSpace(in.SectionID)
+	qID := strings.TrimSpace(in.QuestionID)
+	for si := range rec.Definition.Sections {
+		if qID != "" {
+			for qi := range rec.Definition.Sections[si].Questions {
+				if rec.Definition.Sections[si].Questions[qi].ID == qID {
+					rec.Definition.Sections[si].Questions[qi].AudioURL = in.URL
+				}
+			}
+		} else if secID == "" || rec.Definition.Sections[si].ID == secID {
+			rec.Definition.Sections[si].AudioURL = in.URL
+			break
+		}
+	}
+	if err := s.tests.Update(r.Context(), rec.ID, rec.Definition, rec.IsPublic); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"redirect": fmt.Sprintf("/tests/%s/edit?saved=1", rec.ID)})
 }
 
 func isDangerousFileHeader(head []byte) bool {

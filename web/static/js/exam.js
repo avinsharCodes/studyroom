@@ -20,6 +20,72 @@
     }, 2400);
   };
 
+  // Support direct Vercel Blob upload (<= 20 MB) on test audio form while keeping local multipart fallback.
+  document.addEventListener("submit", async function (ev) {
+    var form = ev.target;
+    if (!form || !form.matches || !form.matches("form[data-audio-form]")) return;
+    if (form.dataset.localSubmit === "1") {
+      delete form.dataset.localSubmit;
+      return;
+    }
+    var fileIn = form.querySelector("input[type='file']");
+    if (!fileIn || !fileIn.files || !fileIn.files[0]) return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    var file = fileIn.files[0];
+    if (file.size > 20 * 1024 * 1024) {
+      window.studyToast("Audio exceeds 20 MB limit");
+      return;
+    }
+    var testID = form.getAttribute("data-test-id") || "";
+    var secSel = form.querySelector("[name='section_id']");
+    try {
+      var tResp = await fetch("/tests/" + testID + "/audio/ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: file.name, size: file.size })
+      });
+      if (!tResp.ok) throw new Error(await tResp.text() || "audio validation failed");
+      var plan = await tResp.json();
+      if (plan.mode !== "blob") {
+        form.dataset.localSubmit = "1";
+        form.submit();
+        return;
+      }
+      var tokResp = await fetch("/api/blob-upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticket: plan.ticket })
+      });
+      if (!tokResp.ok) throw new Error(await tokResp.text() || "token error");
+      var tokData = await tokResp.json();
+      var encodedPath = plan.pathname.split("/").map(encodeURIComponent).join("/");
+      var putResp = await fetch("https://blob.vercel-storage.com/" + encodedPath, {
+        method: "PUT",
+        headers: {
+          "Authorization": "Bearer " + tokData.clientToken,
+          "x-api-version": "7",
+          "x-content-type": plan.contentType || "audio/mpeg"
+        },
+        body: file
+      });
+      if (!putResp.ok) throw new Error("blob audio upload failed");
+      var putData = await putResp.json();
+      var cResp = await fetch("/tests/" + testID + "/audio/commit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: putData.url, section_id: secSel ? secSel.value : "" })
+      });
+      if (!cResp.ok) throw new Error(await cResp.text() || "audio commit failed");
+      var out = await cResp.json();
+      window.location.href = out.redirect || ("/tests/" + testID + "/edit?saved=1");
+    } catch (err) {
+      window.studyToast(err.message || "Audio upload failed");
+    }
+  }, true);
+
   // Enforce optional max_audio_plays on <audio data-max-plays="N"> (initial load + HTMX swaps)
   function bindAudioCaps(scope) {
     (scope || document).querySelectorAll("audio[data-max-plays]").forEach(function (audio) {

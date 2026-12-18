@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,8 @@ func (s *Server) registerPageAndRoomRoutes() {
 	s.mux.HandleFunc("POST /r/{code}/close", s.handleCloseRoom)
 
 	s.mux.HandleFunc("POST /r/{code}/docs", s.handleRoomDocsUpload)
+	s.mux.HandleFunc("POST /r/{code}/docs/ticket", s.handleDocTicket)
+	s.mux.HandleFunc("POST /r/{code}/docs/commit", s.handleDocCommit)
 	s.mux.HandleFunc("POST /r/{code}/docs/clear", s.handleRoomDocsClear)
 	s.mux.HandleFunc("GET /r/{code}/docs/{idx}", s.handleRoomDocServe)
 
@@ -188,6 +191,8 @@ func (s *Server) handleRoomPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.maybeLazyClean(r.Context())
+
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
 
@@ -200,6 +205,8 @@ func (s *Server) handleRoomPage(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	s.syncTimers(r.Context(), &room)
 
 	// Host reclaim via ?host_token=...
 	if reclaimTok := strings.TrimSpace(r.URL.Query().Get("host_token")); reclaimTok != "" {
@@ -251,6 +258,8 @@ func (s *Server) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.maybeLazyClean(r.Context())
+
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 	w.Header().Set("Pragma", "no-cache")
 
@@ -263,6 +272,8 @@ func (s *Server) handleRoomJoin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	s.syncTimers(r.Context(), &room)
 
 	ip := clientIP(r, s.cfg.TrustProxy)
 	if !s.pinLimiter.Allow(ip, room.Code) {
@@ -621,6 +632,11 @@ func (s *Server) handleSaveRoomAnswers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "round is already locked", http.StatusConflict)
 		return
 	}
+	s.syncTimers(r.Context(), &room)
+	if room.Phase != "active" {
+		http.Error(w, "timer expired; round revealed", http.StatusConflict)
+		return
+	}
 	var activeTest *store.TestRecord
 	if room.Mode == "test" && room.ActiveTestID != "" {
 		if rec, err := s.tests.GetByID(r.Context(), room.ActiveTestID); err == nil {
@@ -961,13 +977,32 @@ func (s *Server) renderTimerUpdate(w http.ResponseWriter, r *http.Request, room 
 	_, _ = buf.WriteTo(w)
 }
 
-// removeDocs deletes a slice of stored room doc files from disk.
+// maxDocBytes returns the per-file upload limit in bytes (default 20 MB).
+func (s *Server) maxDocBytes() int64 {
+	if s.cfg.DocMaxBytes > 0 {
+		return s.cfg.DocMaxBytes
+	}
+	return 20 << 20
+}
+
+// removeDocs deletes temporary room files either from Vercel Blob or local disk.
 func (s *Server) removeDocs(docs []models.RoomDocFile) {
 	dir := s.docDir()
+	var blobURLs []string
 	for _, d := range docs {
-		if d.StoredName != "" {
-			_ = os.Remove(filepath.Join(dir, filepath.Base(d.StoredName)))
+		if d.StoredName == "" {
+			continue
 		}
+		if strings.HasPrefix(d.StoredName, "https://") || strings.HasPrefix(d.StoredName, "http://") {
+			blobURLs = append(blobURLs, d.StoredName)
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, filepath.Base(d.StoredName)))
+	}
+	if len(blobURLs) > 0 && s.blob != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.blob.DeleteURLs(ctx, blobURLs)
 	}
 }
 
@@ -1034,9 +1069,10 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRoomDocUploadBytes)
-	if err := r.ParseMultipartForm(maxRoomDocUploadBytes); err != nil {
-		http.Error(w, "uploaded study files exceed 50 MB limit or invalid form", http.StatusBadRequest)
+	maxBytes := s.maxDocBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	if err := r.ParseMultipartForm(maxBytes); err != nil {
+		http.Error(w, fmt.Sprintf("uploaded files exceed %d MB limit or invalid form", maxBytes>>20), http.StatusBadRequest)
 		return
 	}
 	var headers []*multipart.FileHeader
@@ -1065,9 +1101,9 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed reading uploaded file", http.StatusBadRequest)
 			return
 		}
-		raw, err := io.ReadAll(io.LimitReader(f, maxRoomDocUploadBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 		_ = f.Close()
-		if err != nil || int64(len(raw)) > maxRoomDocUploadBytes || len(raw) == 0 {
+		if err != nil || int64(len(raw)) > maxBytes || len(raw) == 0 {
 			http.Error(w, "invalid or oversized file", http.StatusBadRequest)
 			return
 		}
@@ -1128,6 +1164,174 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 	s.hub.BroadcastSync(room.Code, "stage")
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
 	s.renderStagePartial(w, r, updated, host)
+}
+
+// handleDocTicket validates upload metadata and signs Vercel Blob tickets (or returns mode=local).
+func (s *Server) handleDocTicket(w http.ResponseWriter, r *http.Request) {
+	room, _, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if s.blob == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"mode": "local"})
+		return
+	}
+	var in struct {
+		Files []struct {
+			Name string `json:"name"`
+			Size int64  `json:"size"`
+		} `json:"files"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil || len(in.Files) == 0 || len(in.Files) > 25 {
+		http.Error(w, "select 1 to 25 files", http.StatusBadRequest)
+		return
+	}
+
+	maxBytes := s.maxDocBytes()
+	type ticketItem struct {
+		Pathname     string `json:"pathname"`
+		Ticket       string `json:"ticket"`
+		ContentType  string `json:"contentType"`
+		OriginalName string `json:"originalName"`
+		Kind         string `json:"kind"`
+	}
+	var items []ticketItem
+	var batchKind string
+
+	for _, f := range in.Files {
+		if f.Size <= 0 || f.Size > maxBytes {
+			http.Error(w, fmt.Sprintf("%s exceeds %d MB limit", filepath.Base(f.Name), maxBytes>>20), http.StatusBadRequest)
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(f.Name))
+		kind, mime := docKindAndMIME(ext)
+		if kind == "" {
+			http.Error(w, "unsupported file type; allowed: .pdf, .png, .jpg, .jpeg, .webp, .gif, .md", http.StatusBadRequest)
+			return
+		}
+		if batchKind == "" {
+			batchKind = kind
+		} else if batchKind != kind {
+			http.Error(w, "cannot mix PDF, images, and markdown in one upload", http.StatusBadRequest)
+			return
+		}
+		tok, err := models.RandomToken(12)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		path := "room_docs/" + room.Code + "/" + tok + ext
+		ticket, err := s.blob.SignTicket(path, maxBytes, []string{mime, "text/plain", "application/octet-stream"}, 5*time.Minute)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		items = append(items, ticketItem{
+			Pathname:     path,
+			Ticket:       ticket,
+			ContentType:  mime,
+			OriginalName: filepath.Base(f.Name),
+			Kind:         kind,
+		})
+	}
+	if (batchKind == "pdf" || batchKind == "markdown") && len(items) > 1 {
+		http.Error(w, "upload one PDF or Markdown file at a time (or multiple images)", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mode": "blob", "items": items})
+}
+
+// handleDocCommit verifies magic bytes of direct Vercel Blob uploads and activates them in the room.
+func (s *Server) handleDocCommit(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if s.blob == nil {
+		http.Error(w, "blob storage not enabled", http.StatusServiceUnavailable)
+		return
+	}
+	var in struct {
+		Files []struct {
+			URL  string `json:"url"`
+			Name string `json:"name"`
+			Kind string `json:"kind"`
+		} `json:"files"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil || len(in.Files) == 0 || len(in.Files) > 25 {
+		http.Error(w, "invalid commit payload", http.StatusBadRequest)
+		return
+	}
+
+	nowSec := time.Now().UTC().Unix()
+	var docs []models.RoomDocFile
+	var batchKind string
+	var uploadedURLs []string
+	for _, f := range in.Files {
+		uploadedURLs = append(uploadedURLs, f.URL)
+	}
+
+	for _, f := range in.Files {
+		ext := strings.ToLower(filepath.Ext(f.Name))
+		head, err := s.blob.FetchHead(r.Context(), f.URL, 512)
+		if err != nil {
+			_ = s.blob.DeleteURLs(r.Context(), uploadedURLs)
+			http.Error(w, "failed verifying uploaded blob", http.StatusBadRequest)
+			return
+		}
+		kind, err := checkDocBytes(ext, head)
+		if err != nil {
+			_ = s.blob.DeleteURLs(r.Context(), uploadedURLs)
+			http.Error(w, fmt.Sprintf("%s: %v", filepath.Base(f.Name), err), http.StatusBadRequest)
+			return
+		}
+		if batchKind == "" {
+			batchKind = kind
+		} else if batchKind != kind {
+			_ = s.blob.DeleteURLs(r.Context(), uploadedURLs)
+			http.Error(w, "cannot mix file kinds", http.StatusBadRequest)
+			return
+		}
+		docs = append(docs, models.RoomDocFile{
+			StoredName:   f.URL,
+			OriginalName: filepath.Base(f.Name),
+			Kind:         kind,
+			UploadedAt:   nowSec,
+		})
+	}
+	if (batchKind == "pdf" || batchKind == "markdown") && len(docs) > 1 {
+		_ = s.blob.DeleteURLs(r.Context(), uploadedURLs)
+		http.Error(w, "upload one PDF or Markdown file at a time", http.StatusBadRequest)
+		return
+	}
+
+	s.removeDocs(room.Docs)
+	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, docs); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "stage")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderStagePartial(w, r, updated, host)
+}
+
+func docKindAndMIME(ext string) (string, string) {
+	switch ext {
+	case ".pdf":
+		return "pdf", "application/pdf"
+	case ".png":
+		return "image", "image/png"
+	case ".jpg", ".jpeg":
+		return "image", "image/jpeg"
+	case ".webp":
+		return "image", "image/webp"
+	case ".gif":
+		return "image", "image/gif"
+	case ".md":
+		return "markdown", "text/markdown"
+	default:
+		return "", ""
+	}
 }
 
 // checkDocBytes verifies file extension matches magic bytes or valid UTF-8 text.
@@ -1195,14 +1399,18 @@ func (s *Server) handleRoomDocServe(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store, private")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Content-Disposition", "inline")
+	if strings.HasPrefix(doc.StoredName, "https://") || strings.HasPrefix(doc.StoredName, "http://") {
+		http.Redirect(w, r, doc.StoredName, http.StatusFound)
+		return
+	}
 	name := filepath.Base(doc.StoredName)
 	if name == "." || name == "/" || strings.Contains(name, "..") {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store, private")
-	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-	w.Header().Set("Content-Disposition", "inline")
 	if doc.Kind == "markdown" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	}
@@ -1294,6 +1502,7 @@ func (s *Server) handlePartialStage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.syncTimers(r.Context(), &room)
 	s.renderStagePartial(w, r, room, p)
 }
 
@@ -1302,7 +1511,84 @@ func (s *Server) handlePartialSheet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.syncTimers(r.Context(), &room)
 	s.renderSheetPartial(w, r, room, p)
+}
+
+// syncTimers checks whether an active timer deadline has passed and resolves it atomically.
+func (s *Server) syncTimers(ctx context.Context, room *store.RoomRecord) {
+	if room == nil || room.Phase != "active" || room.TimerEndsAt == nil || !time.Now().UTC().After(*room.TimerEndsAt) {
+		return
+	}
+	if room.Mode == "screen" {
+		if err := s.rooms.RevealRound(ctx, room.Code, nil); err == nil {
+			if updated, err := s.rooms.GetRoom(ctx, room.Code); err == nil {
+				*room = updated
+				s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+			}
+		}
+		return
+	}
+	if room.ActiveTestID == "" {
+		return
+	}
+	rec, err := s.tests.GetByID(ctx, room.ActiveTestID)
+	if err != nil {
+		return
+	}
+	var defPtr = &rec.Definition
+	if rec.Definition.Config.AllowSectionJump {
+		total := len(rec.Definition.Sections)
+		if total > 0 {
+			_, _, okAdv, err := s.rooms.AdvanceSectionIfMatch(ctx, room.Code, room.RoundNumber, room.ActiveSectionIndex, 1, 0, defPtr)
+			if err == nil && okAdv {
+				if updated, err := s.rooms.GetRoom(ctx, room.Code); err == nil {
+					*room = updated
+					s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+				}
+			}
+		}
+		return
+	}
+	nextDur := 0
+	if room.ActiveSectionIndex+1 < len(rec.Definition.Sections) {
+		nextDur = rec.Definition.Sections[room.ActiveSectionIndex+1].DurationSeconds
+	}
+	_, _, okAdv, err := s.rooms.AdvanceSectionIfMatch(ctx, room.Code, room.RoundNumber, room.ActiveSectionIndex, len(rec.Definition.Sections), nextDur, defPtr)
+	if err == nil && okAdv {
+		if updated, err := s.rooms.GetRoom(ctx, room.Code); err == nil {
+			*room = updated
+			s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
+		}
+	}
+}
+
+// maybeLazyClean runs expired-doc and empty-room sweeps at most once per minute across instances.
+func (s *Server) maybeLazyClean(ctx context.Context) {
+	if !s.hub.TryCleanLock(time.Minute) {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	s.CleanDocs(cleanCtx)
+	s.CleanEmptyRooms(cleanCtx)
+}
+
+// handleCronClean authorizes CRON_SECRET and sweeps expired docs and empty rooms.
+func (s *Server) handleCronClean(w http.ResponseWriter, r *http.Request) {
+	secret := strings.TrimSpace(s.cfg.CronSecret)
+	if secret == "" {
+		http.Error(w, "CRON_SECRET not set", http.StatusUnauthorized)
+		return
+	}
+	auth := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(auth), []byte(secret)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	docs := s.CleanDocs(r.Context())
+	rooms := s.CleanEmptyRooms(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"docs": docs, "rooms": rooms})
 }
 
 func (s *Server) handlePartialHistory(w http.ResponseWriter, r *http.Request) {

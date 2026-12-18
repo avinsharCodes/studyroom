@@ -130,19 +130,35 @@
     sendWS({ type: "rtc_answer", target_id: fromID, payload: pc.localDescription });
   }
 
+  var hasOpened = false;
+  var pingTimer = null;
+  var expiredTriggered = false;
+
   function connectWS() {
     var proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     ws = new WebSocket(proto + "//" + window.location.host + "/ws/rooms/" + roomCode);
     ws.onopen = function () {
       if (statusBadge) statusBadge.textContent = "Live Sync";
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(function () {
+        sendWS({ type: "ping" });
+      }, 20000);
+      if (hasOpened) {
+        ["participants", "stage", "sheet"].forEach(refreshTarget);
+      }
+      hasOpened = true;
     };
     ws.onclose = function (ev) {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
       if (ev.code === 4003 || ev.code === 4004) {
         window.location.reload();
         return;
       }
       if (statusBadge) statusBadge.textContent = "Reconnecting...";
-      setTimeout(connectWS, 2000);
+      setTimeout(connectWS, 1500 + Math.floor(Math.random() * 800));
     };
     ws.onmessage = async function (ev) {
       var msg;
@@ -258,8 +274,18 @@
     if (endsMs && endsMs > 0) {
       var rem = Math.max(0, Math.ceil((endsMs - Date.now()) / 1000));
       timerEl.textContent = fmtTimer(rem);
+      if (rem === 0 && !expiredTriggered) {
+        expiredTriggered = true;
+        setTimeout(function () {
+          refreshTarget("stage");
+          refreshTarget("sheet");
+        }, 600);
+      } else if (rem > 0) {
+        expiredTriggered = false;
+      }
       return;
     }
+    expiredTriggered = false;
     var pendSec = parseInt(timerEl.getAttribute("data-pending-sec") || "0", 10);
     if (pendSec && pendSec > 0) {
       timerEl.textContent = "Ready " + fmtTimer(pendSec);

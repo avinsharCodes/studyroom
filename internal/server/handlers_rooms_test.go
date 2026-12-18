@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -992,5 +993,142 @@ func TestEmptyRoomAutoClose(t *testing.T) {
 	}
 	if r2.IsClosed {
 		t.Fatal("expected room with online member to remain open")
+	}
+}
+
+// TestDocBlobAndCron verifies 20MB ticket signing, Vercel Blob commit validation, redirect serving, close delete, and Cron auth.
+func TestDocBlobAndCron(t *testing.T) {
+	var deleted []string
+	blobSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.pdf":
+			_, _ = w.Write([]byte("%PDF-1.4\nhello"))
+		case "/bad.pdf":
+			_, _ = w.Write([]byte("MZ\x90\x00"))
+		case "/delete":
+			var body struct {
+				URLs []string `json:"urls"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			deleted = append(deleted, body.URLs...)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer blobSrv.Close()
+
+	tmp := t.TempDir()
+	conn, err := db.Open(filepath.Join(tmp, "blob.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	cfg := config.Config{
+		Addr:        ":0",
+		DBPath:      filepath.Join(tmp, "blob.db"),
+		UploadDir:   filepath.Join(tmp, "uploads"),
+		BlobToken:   "vercel_blob_rw_test",
+		CronSecret:  "topsecret",
+		DocMaxBytes: 20 << 20,
+	}
+	ts := store.NewTestStore(conn)
+	rs := store.NewRoomStore(conn)
+	hub := realtime.NewHub(rs, ts)
+	srv, err := server.New(cfg, ts, rs, hub)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	srv.SetBlobBaseURL(blobSrv.URL)
+	h := srv.Handler()
+
+	code, hostCookies := createRoomViaHTTP(t, h, "Blob Room", "screen", "1234", true)
+
+	// 1. Over 20 MB rejected, valid PDF receives signed ticket.
+	overReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs/ticket", strings.NewReader(`{"files":[{"name":"huge.pdf","size":22020096}]}`))
+	addCookies(overReq, hostCookies)
+	overRec := httptest.NewRecorder()
+	h.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >20MB ticket, got %d", overRec.Code)
+	}
+
+	okReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs/ticket", strings.NewReader(`{"files":[{"name":"ok.pdf","size":1024}]}`))
+	addCookies(okReq, hostCookies)
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), `"mode":"blob"`) {
+		t.Fatalf("expected mode=blob ticket, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+
+	// 2. Fake header blob gets rejected and deleted.
+	badCommit := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs/commit", strings.NewReader(`{"files":[{"url":"`+blobSrv.URL+`/bad.pdf","name":"bad.pdf","kind":"pdf"}]}`))
+	addCookies(badCommit, hostCookies)
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badCommit)
+	if badRec.Code != http.StatusBadRequest || len(deleted) != 1 {
+		t.Fatalf("expected 400 + immediate delete on spoofed blob, got %d deleted=%#v", badRec.Code, deleted)
+	}
+
+	// 3. Valid commit saves blob URL, /docs/0 redirects 302, /close deletes blob URL.
+	deleted = nil
+	goodCommit := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs/commit", strings.NewReader(`{"files":[{"url":"`+blobSrv.URL+`/ok.pdf","name":"ok.pdf","kind":"pdf"}]}`))
+	addCookies(goodCommit, hostCookies)
+	goodRec := httptest.NewRecorder()
+	h.ServeHTTP(goodRec, goodCommit)
+	if goodRec.Code != http.StatusOK || !strings.Contains(goodRec.Body.String(), "doc-canvas") {
+		t.Fatalf("expected 200 stage after blob commit, got %d", goodRec.Code)
+	}
+
+	getDoc := httptest.NewRequest(http.MethodGet, "/r/"+code+"/docs/0", nil)
+	addCookies(getDoc, hostCookies)
+	docRec := httptest.NewRecorder()
+	h.ServeHTTP(docRec, getDoc)
+	if docRec.Code != http.StatusFound || docRec.Header().Get("Location") != blobSrv.URL+"/ok.pdf" {
+		t.Fatalf("expected 302 redirect to blob URL, got %d loc=%q", docRec.Code, docRec.Header().Get("Location"))
+	}
+
+	closeReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/close", nil)
+	addCookies(closeReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), closeReq)
+	if len(deleted) != 1 || deleted[0] != blobSrv.URL+"/ok.pdf" {
+		t.Fatalf("expected End Room to delete blob URL, got %#v", deleted)
+	}
+
+	// 4. Cron endpoint enforces CRON_SECRET.
+	unauth := httptest.NewRequest(http.MethodGet, "/api/cron/clean", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauth)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without CRON_SECRET, got %d", unauthRec.Code)
+	}
+	authReq := httptest.NewRequest(http.MethodGet, "/api/cron/clean", nil)
+	authReq.Header.Set("Authorization", "Bearer topsecret")
+	authRec := httptest.NewRecorder()
+	h.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK || !strings.Contains(authRec.Body.String(), `"rooms"`) {
+		t.Fatalf("expected 200 JSON from cron endpoint, got %d (%s)", authRec.Code, authRec.Body.String())
+	}
+}
+
+// TestLazyTimerExpiry checks expired active timers resolve cleanly on request without goroutines.
+func TestLazyTimerExpiry(t *testing.T) {
+	srv, _, rs := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Lazy Timer", "screen", "1234", true)
+
+	past := time.Now().UTC().Add(-2 * time.Second)
+	if err := rs.SetTimer(context.Background(), code, &past); err != nil {
+		t.Fatalf("SetTimer: %v", err)
+	}
+
+	// Loading sheet triggers lazy timer resolution -> screen round reveals automatically.
+	req := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(req, hostCookies)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Revealed Answers") {
+		t.Fatalf("expected expired timer to reveal round lazily, got %d:\n%s", rec.Code, rec.Body.String())
 	}
 }

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/blob-upload.js": {
+      "maxDuration": 30
+    },
+    "main.go": {
+      "maxDuration": 300
+    }
+  },
+  "routes": [
+    {
+      "src": "/api/blob-upload",
+      "dest": "/api/blob-upload.js"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/main.go"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/clean",
+      "schedule": "0 0 * * *"
+    }
+  ]
+}

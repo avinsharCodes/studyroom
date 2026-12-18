@@ -9,6 +9,8 @@ uploads/
 
 # Build artifacts and Go test/coverage outputs
 bin/
+node_modules/
+/main
 /studyroom
 *.exe
 *.test

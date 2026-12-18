@@ -64,8 +64,10 @@ type roomState struct {
 type Hub struct {
 	roomsStore *store.RoomStore
 	testsStore *store.TestStore
+	bus        *redisBus
 	mu         sync.Mutex
 	rooms      map[string]*roomState
+	lastClean  time.Time
 }
 
 func NewHub(rooms *store.RoomStore, tests *store.TestStore) *Hub {
@@ -73,6 +75,26 @@ func NewHub(rooms *store.RoomStore, tests *store.TestStore) *Hub {
 		roomsStore: rooms,
 		testsStore: tests,
 		rooms:      make(map[string]*roomState),
+	}
+}
+
+// EnableRedis attaches an external Redis bus for multi-instance WebSocket sync and presence.
+func (h *Hub) EnableRedis(redisURL string) error {
+	if strings.TrimSpace(redisURL) == "" {
+		return nil
+	}
+	bus, err := newRedisBus(redisURL)
+	if err != nil {
+		return err
+	}
+	h.bus = bus
+	return nil
+}
+
+// Close releases any external Redis subscriptions held by the hub.
+func (h *Hub) Close() {
+	if h.bus != nil {
+		h.bus.close()
 	}
 }
 
@@ -118,6 +140,16 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 	}
 	h.mu.Unlock()
 
+	if h.bus != nil {
+		h.bus.ensureSub(code, h.handleBusMsg)
+		h.bus.setOnline(code, participantID, true)
+		if notifyPresenterID == "" {
+			if pid := h.bus.getShare(code); pid != "" && pid != participantID {
+				notifyPresenterID = pid
+			}
+		}
+	}
+
 	if firstSocketForParticipant {
 		h.broadcastAll(code, participantID, OutboundMessage{Type: "presence", FromID: participantID})
 	}
@@ -132,6 +164,7 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 		var wasPresenter bool
 		var lastSocketForParticipant bool
 		h.mu.Lock()
+		var emptyLocal bool
 		if st, ok := h.rooms[code]; ok {
 			delete(st.clients, cl)
 			stillConnected := false
@@ -148,11 +181,23 @@ func (h *Hub) ServeParticipant(ctx context.Context, roomCode, participantID, rol
 			}
 			if len(st.clients) == 0 {
 				st.emptySince = time.Now().UTC()
+				emptyLocal = true
 			}
 		}
 		h.mu.Unlock()
 		cl.shutdown(websocket.StatusNormalClosure, "")
+		if h.bus != nil {
+			if lastSocketForParticipant {
+				h.bus.setOnline(code, participantID, false)
+			}
+			if emptyLocal {
+				h.bus.stopSub(code)
+			}
+		}
 		if wasPresenter {
+			if h.bus != nil {
+				h.bus.setShare(code, "")
+			}
 			h.broadcastAll(code, participantID, OutboundMessage{Type: "rtc_share_stop", FromID: participantID})
 		}
 		if lastSocketForParticipant {
@@ -196,6 +241,12 @@ func (h *Hub) handleClientMessage(ctx context.Context, roomCode, senderID string
 	}
 
 	switch in.Type {
+	case "ping":
+		if h.bus != nil {
+			h.bus.setOnline(roomCode, senderID, true)
+		}
+		return
+
 	case "rtc_share_start":
 		room, err := h.roomsStore.GetRoom(ctx, roomCode)
 		if err != nil || room.PresenterParticipantID != senderID {
@@ -217,6 +268,15 @@ func (h *Hub) handleClientMessage(ctx context.Context, roomCode, senderID string
 		}
 		h.mu.Unlock()
 
+		if h.bus != nil {
+			h.bus.setShare(roomCode, senderID)
+			for pid := range h.bus.onlineMap(roomCode) {
+				if _, ok := seen[pid]; !ok && pid != senderID {
+					viewers = append(viewers, pid)
+				}
+			}
+		}
+
 		h.broadcastAll(roomCode, senderID, OutboundMessage{Type: "rtc_share_start", FromID: senderID})
 		for _, vid := range viewers {
 			h.sendToParticipant(roomCode, senderID, OutboundMessage{Type: "rtc_viewer_joined", FromID: vid})
@@ -232,6 +292,9 @@ func (h *Hub) handleClientMessage(ctx context.Context, roomCode, senderID string
 			rs.sharingActive = false
 		}
 		h.mu.Unlock()
+		if h.bus != nil {
+			h.bus.setShare(roomCode, "")
+		}
 		h.broadcastAll(roomCode, senderID, OutboundMessage{Type: "rtc_share_stop", FromID: senderID})
 
 	case "rtc_offer":
@@ -278,6 +341,11 @@ func (h *Hub) handleClientMessage(ctx context.Context, roomCode, senderID string
 func (h *Hub) ConnectedParticipantIDs(roomCode string) map[string]bool {
 	code := strings.ToUpper(strings.TrimSpace(roomCode))
 	out := make(map[string]bool)
+	if h.bus != nil {
+		for pid := range h.bus.onlineMap(code) {
+			out[pid] = true
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if rs, ok := h.rooms[code]; ok {
@@ -300,10 +368,20 @@ func (h *Hub) BroadcastSync(roomCode string, targets ...string) {
 
 func (h *Hub) NotifyWaitingUpdate(roomCode string) {
 	code := strings.ToUpper(roomCode)
-	data, err := json.Marshal(OutboundMessage{
+	msg := OutboundMessage{
 		Type:    "sync",
 		Targets: []string{"waiting"},
-	})
+	}
+	if h.bus != nil {
+		if err := h.bus.pub(code, busMsg{Kind: "hosts", Msg: msg}); err == nil {
+			return
+		}
+	}
+	h.deliverHostsLocal(code, msg)
+}
+
+func (h *Hub) deliverHostsLocal(code string, msg OutboundMessage) {
+	data, err := json.Marshal(msg)
 	if err != nil {
 		return
 	}
@@ -333,6 +411,12 @@ func (h *Hub) StopPresenterShare(roomCode, oldPresenterID string) {
 		rs.presenterID = ""
 	}
 	h.mu.Unlock()
+	if h.bus != nil {
+		if h.bus.getShare(code) == oldPresenterID {
+			h.bus.setShare(code, "")
+			wasActive = true
+		}
+	}
 	if wasActive {
 		h.broadcastAll(code, "", OutboundMessage{Type: "rtc_share_stop", FromID: oldPresenterID})
 	}
@@ -340,6 +424,16 @@ func (h *Hub) StopPresenterShare(roomCode, oldPresenterID string) {
 
 func (h *Hub) KickParticipant(roomCode, participantID, reason string) {
 	code := strings.ToUpper(roomCode)
+	if h.bus != nil {
+		h.bus.setOnline(code, participantID, false)
+		if err := h.bus.pub(code, busMsg{Kind: "kick", TargetID: participantID, Reason: reason}); err == nil {
+			return
+		}
+	}
+	h.kickLocal(code, participantID, reason)
+}
+
+func (h *Hub) kickLocal(code, participantID, reason string) {
 	payload, _ := json.Marshal(reason)
 	msgBytes, _ := json.Marshal(OutboundMessage{Type: "kicked", Payload: payload})
 
@@ -362,6 +456,9 @@ func (h *Hub) KickParticipant(roomCode, participantID, reason string) {
 	h.mu.Unlock()
 
 	if wasSharing {
+		if h.bus != nil {
+			h.bus.setShare(code, "")
+		}
 		h.broadcastAll(code, participantID, OutboundMessage{Type: "rtc_share_stop", FromID: participantID})
 	}
 
@@ -378,6 +475,16 @@ func (h *Hub) KickParticipant(roomCode, participantID, reason string) {
 
 func (h *Hub) CloseRoom(roomCode string) {
 	code := strings.ToUpper(roomCode)
+	if h.bus != nil {
+		h.bus.setShare(code, "")
+		if err := h.bus.pub(code, busMsg{Kind: "close"}); err == nil {
+			return
+		}
+	}
+	h.closeRoomLocal(code)
+}
+
+func (h *Hub) closeRoomLocal(code string) {
 	msgBytes, _ := json.Marshal(OutboundMessage{Type: "room_closed"})
 
 	h.mu.Lock()
@@ -475,6 +582,15 @@ func (h *Hub) CancelTimer(roomCode string) {
 }
 
 func (h *Hub) broadcastAll(roomCode, excludeID string, msg OutboundMessage) {
+	if h.bus != nil {
+		if err := h.bus.pub(strings.ToUpper(roomCode), busMsg{Kind: "all", ExcludeID: excludeID, Msg: msg}); err == nil {
+			return
+		}
+	}
+	h.deliverAllLocal(strings.ToUpper(roomCode), excludeID, msg)
+}
+
+func (h *Hub) deliverAllLocal(roomCode, excludeID string, msg OutboundMessage) {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return
@@ -497,6 +613,15 @@ func (h *Hub) broadcastAll(roomCode, excludeID string, msg OutboundMessage) {
 }
 
 func (h *Hub) sendToParticipant(roomCode, targetID string, msg OutboundMessage) {
+	if h.bus != nil {
+		if err := h.bus.pub(strings.ToUpper(roomCode), busMsg{Kind: "target", TargetID: targetID, Msg: msg}); err == nil {
+			return
+		}
+	}
+	h.deliverTargetLocal(strings.ToUpper(roomCode), targetID, msg)
+}
+
+func (h *Hub) deliverTargetLocal(roomCode, targetID string, msg OutboundMessage) {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return
@@ -518,9 +643,30 @@ func (h *Hub) sendToParticipant(roomCode, targetID string, msg OutboundMessage) 
 	}
 }
 
+// handleBusMsg dispatches a Redis Pub/Sub event to local room sockets.
+func (h *Hub) handleBusMsg(code string, env busMsg) {
+	switch env.Kind {
+	case "all":
+		h.deliverAllLocal(code, env.ExcludeID, env.Msg)
+	case "target":
+		h.deliverTargetLocal(code, env.TargetID, env.Msg)
+	case "hosts":
+		h.deliverHostsLocal(code, env.Msg)
+	case "kick":
+		h.kickLocal(code, env.TargetID, env.Reason)
+	case "close":
+		h.closeRoomLocal(code)
+	}
+}
+
 // EmptySince returns when the last connected client left the room, if tracked.
 func (h *Hub) EmptySince(roomCode string) (time.Time, bool) {
 	code := strings.ToUpper(roomCode)
+	if h.bus != nil {
+		if t, ok := h.bus.emptySince(code); ok {
+			return t, true
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rs, ok := h.rooms[code]
@@ -528,4 +674,19 @@ func (h *Hub) EmptySince(roomCode string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return rs.emptySince, true
+}
+
+// TryCleanLock throttles lazy background sweeps to once per interval across instances.
+func (h *Hub) TryCleanLock(ttl time.Duration) bool {
+	if h.bus != nil {
+		return h.bus.tryLock("sr:clean:lock", ttl)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now().UTC()
+	if now.Sub(h.lastClean) < ttl {
+		return false
+	}
+	h.lastClean = now
+	return true
 }

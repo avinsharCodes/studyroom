@@ -7,7 +7,7 @@
   <button type="button" id="btn-share-stop" class="btn btn-danger btn-sm" style="display:none;">Stop Sharing</button>
   {{end}}
   {{if .IsHost}}
-  <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:inline-flex; align-items:center; margin:0;">
+  <form data-doc-form="1" data-room-code="{{.Room.Code}}" data-max-mb="20" hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:inline-flex; align-items:center; margin:0;">
     <label class="btn btn-secondary btn-sm" style="cursor:pointer; margin:0;" title="Upload PDF, images, or Markdown for independent member viewing">
       Upload PDF / Image / MD
       <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" hidden onchange="this.form.requestSubmit()">
@@ -121,8 +121,8 @@
 
   <div class="panel" style="margin-top:0.75rem; padding:0.9rem;">
     <h4 style="margin-top:0;">Upload Study Material (PDF, Images, or .md)</h4>
-    <p class="muted" style="font-size:0.84rem; margin-bottom:0.5rem;">Members flip pages independently on a protected canvas (blocks text-scanner extensions like Yomitan). Files are temporary and auto-deleted when the room ends or after 24h.</p>
-    <form hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
+    <p class="muted" style="font-size:0.84rem; margin-bottom:0.5rem;">Members flip pages independently on a protected canvas (blocks text-scanner extensions like Yomitan). Files (max 20 MB) are temporary and auto-deleted when the room ends or after 24h.</p>
+    <form data-doc-form="1" data-room-code="{{.Room.Code}}" data-max-mb="20" hx-post="/r/{{.Room.Code}}/docs" hx-encoding="multipart/form-data" hx-target="#room-stage-body" hx-swap="innerHTML" style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center;">
       <input type="file" name="files" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.md" required style="flex:1; min-width:220px;">
       <button type="submit" class="btn btn-primary btn-sm">Upload to Room</button>
     </form>

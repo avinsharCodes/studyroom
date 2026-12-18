@@ -345,7 +345,7 @@
     if (state.kind === "pdf") {
       if (!window.pdfjsLib) return;
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/static/js/pdf.worker.min.js";
-      var task = window.pdfjsLib.getDocument({ url: "/r/" + roomCode + "/docs/0", withCredentials: true });
+      var task = window.pdfjsLib.getDocument({ url: "/r/" + roomCode + "/docs/0" });
       state.pdfDoc = await task.promise;
       state.totalPages = state.pdfDoc.numPages || 1;
     } else if (state.kind === "image") {
@@ -373,4 +373,108 @@
       setTimeout(renderCurrentPage, 30);
     }
   });
+
+  // Upload a single File directly to Vercel Blob using an HMAC ticket + client token.
+  async function putToVercelBlob(item, file) {
+    var tokResp = await fetch("/api/blob-upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket: item.ticket })
+    });
+    if (!tokResp.ok) {
+      throw new Error(await tokResp.text() || "failed to get blob upload token");
+    }
+    var tokData = await tokResp.json();
+    var encodedPath = item.pathname.split("/").map(encodeURIComponent).join("/");
+    var putResp = await fetch("https://blob.vercel-storage.com/" + encodedPath, {
+      method: "PUT",
+      headers: {
+        "Authorization": "Bearer " + tokData.clientToken,
+        "x-api-version": "7",
+        "x-content-type": item.contentType || file.type || "application/octet-stream"
+      },
+      body: file
+    });
+    if (!putResp.ok) {
+      throw new Error(await putResp.text() || "direct blob upload failed");
+    }
+    return putResp.json();
+  }
+
+  // Intercept room study file uploads: use Vercel Blob direct upload in cloud or HTMX multipart locally.
+  document.addEventListener("submit", async function (ev) {
+    var form = ev.target;
+    if (!form || !form.matches || !form.matches("form[data-doc-form]")) return;
+    if (form.dataset.localSubmit === "1") {
+      delete form.dataset.localSubmit;
+      return;
+    }
+    var input = form.querySelector("input[type='file']");
+    if (!input || !input.files || input.files.length === 0) return;
+
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    var roomCode = form.getAttribute("data-room-code") || "";
+    var maxMB = parseInt(form.getAttribute("data-max-mb") || "20", 10);
+    var files = Array.prototype.slice.call(input.files);
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].size > maxMB * 1024 * 1024) {
+        if (window.studyToast) window.studyToast(files[i].name + " exceeds " + maxMB + " MB limit");
+        input.value = "";
+        return;
+      }
+    }
+
+    try {
+      var meta = files.map(function (f) { return { name: f.name, size: f.size }; });
+      var tResp = await fetch("/r/" + roomCode + "/docs/ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: meta })
+      });
+      if (!tResp.ok) {
+        throw new Error(await tResp.text() || "upload validation failed");
+      }
+      var plan = await tResp.json();
+      if (plan.mode !== "blob") {
+        form.dataset.localSubmit = "1";
+        if (window.htmx) window.htmx.trigger(form, "submit");
+        else form.submit();
+        return;
+      }
+
+      if (window.studyToast) window.studyToast("Uploading " + files.length + " file(s)...");
+      var committed = [];
+      for (var k = 0; k < plan.items.length; k++) {
+        var res = await putToVercelBlob(plan.items[k], files[k]);
+        committed.push({
+          url: res.url,
+          name: plan.items[k].originalName,
+          kind: plan.items[k].kind
+        });
+      }
+      var cResp = await fetch("/r/" + roomCode + "/docs/commit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: committed })
+      });
+      if (!cResp.ok) {
+        throw new Error(await cResp.text() || "failed activating uploaded file");
+      }
+      var html = await cResp.text();
+      var stageBody = document.getElementById("room-stage-body");
+      if (stageBody) {
+        stageBody.innerHTML = html;
+        if (window.htmx) window.htmx.process(stageBody);
+      }
+      input.value = "";
+      window.initRoomDocViewer();
+      document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
+      if (window.studyToast) window.studyToast("Study file ready");
+    } catch (err) {
+      if (window.studyToast) window.studyToast(err.message || "Upload failed");
+      input.value = "";
+    }
+  }, true);
 })();

@@ -124,8 +124,8 @@
 
     <hr style="border:0; border-top:1px solid var(--border); margin:1.25rem 0;">
 
-    <h2>Upload Audio Clip (Max 25 MB)</h2>
-    <form method="post" action="/tests/{{.Test.ID}}/audio" enctype="multipart/form-data">
+    <h2>Upload Audio Clip (Max 20 MB)</h2>
+    <form data-audio-form="1" data-test-id="{{.Test.ID}}" method="post" action="/tests/{{.Test.ID}}/audio" enctype="multipart/form-data">
       <div class="field">
         <label for="audio_section">Attach to Section</label>
         <select id="audio_section" name="section_id">

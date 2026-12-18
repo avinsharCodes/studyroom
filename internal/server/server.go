@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"studyroom/internal/blob"
 	"studyroom/internal/config"
 	"studyroom/internal/realtime"
 	"studyroom/internal/store"
@@ -23,6 +24,7 @@ type Server struct {
 	tests      *store.TestStore
 	rooms      *store.RoomStore
 	hub        *realtime.Hub
+	blob       *blob.Client
 	pinLimiter *PINRateLimiter
 	mux        *http.ServeMux
 	pages      map[string]*template.Template
@@ -48,6 +50,7 @@ func New(cfg config.Config, tests *store.TestStore, rooms *store.RoomStore, hub 
 		tests:      tests,
 		rooms:      rooms,
 		hub:        hub,
+		blob:       blob.New(cfg.BlobToken),
 		pinLimiter: NewPINRateLimiter(10, 5*time.Minute),
 		mux:        http.NewServeMux(),
 		pages:      make(map[string]*template.Template),
@@ -60,7 +63,15 @@ func New(cfg config.Config, tests *store.TestStore, rooms *store.RoomStore, hub 
 	s.registerBaseRoutes()
 	s.registerTestRoutes()
 	s.registerPageAndRoomRoutes()
+	s.mux.HandleFunc("GET /api/cron/clean", s.handleCronClean)
 	return s, nil
+}
+
+// SetBlobBaseURL overrides the Vercel Blob API base URL for testing.
+func (s *Server) SetBlobBaseURL(raw string) {
+	if s.blob != nil {
+		s.blob.SetBaseURL(raw)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -166,6 +177,12 @@ func (s *Server) renderPartial(w http.ResponseWriter, status int, partialName st
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) registerBaseRoutes() {

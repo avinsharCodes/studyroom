@@ -9,6 +9,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.maybeLazyClean(r.Context())
 	pubTests, _ := s.tests.ListPublic(r.Context(), "")
 	myTests, _ := s.tests.ListByIDs(r.Context(), GetMyTestIDs(r))
 

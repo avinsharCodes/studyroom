@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
-// Open opens (or creates) the SQLite database at path, configures WAL and foreign keys,
+// Open opens (or creates) the local SQLite database, configures WAL and foreign keys,
 // and runs idempotent schema migrations.
 func Open(path string) (*sql.DB, error) {
 	if dir := filepath.Dir(path); dir != "." && dir != "" {
@@ -22,8 +25,6 @@ func Open(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Single open connection avoids SQLITE_BUSY under concurrent Go goroutines
-	// and ensures session PRAGMAs apply consistently.
 	conn.SetMaxOpenConns(1)
 
 	pragmas := []string{
@@ -43,4 +44,31 @@ func Open(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+// OpenDSN connects to Neon Postgres when dsn is non-empty, or falls back to local SQLite.
+func OpenDSN(dsn, sqlitePath string) (*sql.DB, bool, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		conn, err := Open(sqlitePath)
+		return conn, false, err
+	}
+
+	conn, err := sql.Open("pgx", trimmed)
+	if err != nil {
+		return nil, true, fmt.Errorf("open postgres: %w", err)
+	}
+	conn.SetMaxOpenConns(10)
+	conn.SetMaxIdleConns(2)
+	conn.SetConnMaxLifetime(5 * time.Minute)
+
+	if err := conn.Ping(); err != nil {
+		_ = conn.Close()
+		return nil, true, fmt.Errorf("ping postgres: %w", err)
+	}
+	if err := MigratePG(conn); err != nil {
+		_ = conn.Close()
+		return nil, true, err
+	}
+	return conn, true, nil
 }

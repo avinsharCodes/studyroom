@@ -12,8 +12,13 @@ import (
 type Config struct {
 	Addr        string
 	DBPath      string
+	DatabaseURL string // Neon Postgres DSN when deployed in cloud
+	RedisURL    string // Redis TLS URL for cross-instance sync
+	BlobToken   string // Vercel Blob read-write token
+	CronSecret  string // Bearer secret protecting /api/cron/clean
 	UploadDir   string
-	DocTTL      time.Duration // max lifetime for uploaded room docs before auto-delete
+	DocMaxBytes int64         // max upload size per file (default 20 MB)
+	DocTTL      time.Duration // max lifetime for uploaded room docs
 	EmptyTTL    time.Duration // max idle time before an empty room auto-closes
 	TrustProxy  bool
 	STUNServers []string
@@ -26,9 +31,21 @@ type Config struct {
 func LoadFromEnv() Config {
 	loadDotEnv(".env")
 
-	addr := getEnv("STUDYROOM_ADDR", ":8080")
+	addr := strings.TrimSpace(os.Getenv("STUDYROOM_ADDR"))
+	if addr == "" {
+		if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+			addr = ":" + port
+		} else {
+			addr = ":8080"
+		}
+	}
+
 	dbPath := getEnv("STUDYROOM_DB_PATH", "data/studyroom.db")
-	uploadDir := getEnv("STUDYROOM_UPLOAD_DIR", "data/uploads")
+	defaultUp := "data/uploads"
+	if os.Getenv("VERCEL") == "1" {
+		defaultUp = "/tmp/studyroom-uploads"
+	}
+	uploadDir := getEnv("STUDYROOM_UPLOAD_DIR", defaultUp)
 	stunRaw := getEnv("STUDYROOM_STUN_SERVERS", "stun:stun.l.google.com:19302")
 
 	var stunServers []string
@@ -41,15 +58,29 @@ func LoadFromEnv() Config {
 	return Config{
 		Addr:        addr,
 		DBPath:      dbPath,
+		DatabaseURL: strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		RedisURL:    strings.TrimSpace(os.Getenv("REDIS_URL")),
+		BlobToken:   strings.TrimSpace(os.Getenv("BLOB_READ_WRITE_TOKEN")),
+		CronSecret:  strings.TrimSpace(os.Getenv("CRON_SECRET")),
 		UploadDir:   uploadDir,
+		DocMaxBytes: parseMaxMB(os.Getenv("STUDYROOM_DOC_MAX_MB"), 20),
 		DocTTL:      parseDocTTL(os.Getenv("STUDYROOM_DOC_TTL_HOURS")),
 		EmptyTTL:    parseMinTTL(os.Getenv("STUDYROOM_EMPTY_ROOM_MINUTES"), 5),
-		TrustProxy:  os.Getenv("STUDYROOM_TRUST_PROXY") == "1",
+		TrustProxy:  os.Getenv("STUDYROOM_TRUST_PROXY") == "1" || os.Getenv("VERCEL") == "1",
 		STUNServers: stunServers,
 		TURNURL:     strings.TrimSpace(os.Getenv("TURN_URL")),
 		TURNUser:    strings.TrimSpace(os.Getenv("TURN_USER")),
 		TURNPass:    strings.TrimSpace(os.Getenv("TURN_PASS")),
 	}
+}
+
+// parseMaxMB parses a megabyte cap and falls back to defMB if unset or invalid.
+func parseMaxMB(raw string, defMB int64) int64 {
+	mb, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || mb <= 0 {
+		mb = defMB
+	}
+	return mb << 20
 }
 
 // parseDocTTL parses hours from env; defaults to 24h (1 day max).
