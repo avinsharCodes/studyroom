@@ -79,6 +79,12 @@ func TestServer_ServesEmbeddedStaticAndSecurityHeaders(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for embedded css, got %d", rec.Code)
 	}
+	hReq := httptest.NewRequest(http.MethodGet, "/healthz/", nil)
+	hRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hRec, hReq)
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), "db=sqlite") {
+		t.Fatalf("expected trailing-slash /healthz/ to return 200 db=sqlite, got %d (%q)", hRec.Code, hRec.Body.String())
+	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))
 	}

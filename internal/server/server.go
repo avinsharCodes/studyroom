@@ -194,8 +194,12 @@ func (s *Server) registerBaseRoutes() {
 		s.mux.HandleFunc("GET /uploads/{file}", s.handleServeUpload)
 	}
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		dbKind := "sqlite"
+		if s.cfg.DatabaseURL != "" {
+			dbKind = "postgres"
+		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+		_, _ = fmt.Fprintf(w, "ok db=%s redis=%v blob=%v", dbKind, s.cfg.RedisURL != "", s.cfg.BlobToken != "")
 	})
 }
 

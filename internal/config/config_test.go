@@ -38,6 +38,16 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("unexpected loaded config: %+v", cfg)
 	}
 
+	// Verify Vercel Neon POSTGRES_URL & Upstash KV_URL aliases work when DATABASE_URL/REDIS_URL are unset.
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("POSTGRES_URL", "postgresql://neon:pass@host/db")
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("KV_URL", "rediss://default:pass@upstash:6379")
+	cfgAlias := LoadFromEnv()
+	if cfgAlias.DatabaseURL != "postgresql://neon:pass@host/db" || cfgAlias.RedisURL != "rediss://default:pass@upstash:6379" {
+		t.Fatalf("expected POSTGRES_URL/KV_URL fallbacks, got db=%q redis=%q", cfgAlias.DatabaseURL, cfgAlias.RedisURL)
+	}
+
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 	if err := os.WriteFile(envPath, []byte("STUDYROOM_DOC_TTL_HOURS=12\n"), 0o644); err != nil {

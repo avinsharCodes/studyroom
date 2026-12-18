@@ -8,7 +8,8 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
 
@@ -54,10 +55,14 @@ func OpenDSN(dsn, sqlitePath string) (*sql.DB, bool, error) {
 		return conn, false, err
 	}
 
-	conn, err := sql.Open("pgx", trimmed)
+	pgCfg, err := pgx.ParseConfig(trimmed)
 	if err != nil {
-		return nil, true, fmt.Errorf("open postgres: %w", err)
+		return nil, true, fmt.Errorf("parse postgres dsn: %w", err)
 	}
+	// Simple protocol avoids PgBouncer/Neon pooler prepared statement errors across pooled connections.
+	pgCfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+
+	conn := stdlib.OpenDB(*pgCfg)
 	conn.SetMaxOpenConns(10)
 	conn.SetMaxIdleConns(2)
 	conn.SetConnMaxLifetime(5 * time.Minute)

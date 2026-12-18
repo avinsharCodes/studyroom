@@ -40,11 +40,13 @@ func LoadFromEnv() Config {
 		}
 	}
 
-	dbPath := getEnv("STUDYROOM_DB_PATH", "data/studyroom.db")
+	defaultDB := "data/studyroom.db"
 	defaultUp := "data/uploads"
 	if os.Getenv("VERCEL") == "1" {
+		defaultDB = "/tmp/studyroom.db"
 		defaultUp = "/tmp/studyroom-uploads"
 	}
+	dbPath := getEnv("STUDYROOM_DB_PATH", defaultDB)
 	uploadDir := getEnv("STUDYROOM_UPLOAD_DIR", defaultUp)
 	stunRaw := getEnv("STUDYROOM_STUN_SERVERS", "stun:stun.l.google.com:19302")
 
@@ -58,8 +60,8 @@ func LoadFromEnv() Config {
 	return Config{
 		Addr:        addr,
 		DBPath:      dbPath,
-		DatabaseURL: strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		RedisURL:    strings.TrimSpace(os.Getenv("REDIS_URL")),
+		DatabaseURL: firstEnv("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING", "POSTGRES_PRISMA_URL", "NEON_DATABASE_URL"),
+		RedisURL:    firstEnv("REDIS_URL", "KV_URL", "UPSTASH_REDIS_URL"),
 		BlobToken:   strings.TrimSpace(os.Getenv("BLOB_READ_WRITE_TOKEN")),
 		CronSecret:  strings.TrimSpace(os.Getenv("CRON_SECRET")),
 		UploadDir:   uploadDir,
@@ -132,4 +134,14 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// firstEnv returns the first non-empty env var matching any candidate name.
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
