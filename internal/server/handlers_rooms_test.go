@@ -192,6 +192,11 @@ func TestRoomScreenMode_BlindAnswersHiddenUntilHostReveals(t *testing.T) {
 		t.Fatalf("config-sheet failed: %d", cfgRec.Code)
 	}
 
+	// Host opens answer sheet before answering.
+	openReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(openReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), openReq)
+
 	hostAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"SECRET_HOST_ANS"}, "lock": {"1"}}.Encode()))
 	hostAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	addCookies(hostAns, hostCookies)
@@ -413,7 +418,7 @@ func TestAllowJumpTimer(t *testing.T) {
 	addCookies(lobbyReq, hostCookies)
 	lobbyRec := httptest.NewRecorder()
 	h.ServeHTTP(lobbyRec, lobbyReq)
-	if !strings.Contains(lobbyRec.Body.String(), "Waiting to Start") || strings.Contains(lobbyRec.Body.String(), "Submit Final") {
+	if !strings.Contains(lobbyRec.Body.String(), "Closed") || strings.Contains(lobbyRec.Body.String(), "Submit Final") {
 		t.Fatalf("expected locked answer sheet in test lobby before test launch, got:\n%s", lobbyRec.Body.String())
 	}
 
@@ -440,7 +445,7 @@ func TestAllowJumpTimer(t *testing.T) {
 	addCookies(shBefore, hostCookies)
 	shRecBefore := httptest.NewRecorder()
 	h.ServeHTTP(shRecBefore, shBefore)
-	if !strings.Contains(shRecBefore.Body.String(), "Waiting to Start") || strings.Contains(shRecBefore.Body.String(), "Submit Final") {
+	if !strings.Contains(shRecBefore.Body.String(), "Closed") || strings.Contains(shRecBefore.Body.String(), "Submit Final") {
 		t.Fatalf("expected locked answer sheet before Start Timer, got:\n%s", shRecBefore.Body.String())
 	}
 	ansBefore := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_q1": {"1"}}.Encode()))
@@ -496,7 +501,11 @@ func TestRoom_LockOnSelectPreventsChangingAnswer(t *testing.T) {
 	code := strings.Split(strings.Trim(loc, "/"), "/")[1]
 	hostCookies := rec.Result().Cookies()
 
-	// Verify 7 options rendered
+	// Open answer sheet, then verify 7 options rendered
+	openReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(openReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), openReq)
+
 	pageReq := httptest.NewRequest(http.MethodGet, "/r/"+code, nil)
 	addCookies(pageReq, hostCookies)
 	pageRec := httptest.NewRecorder()
@@ -717,7 +726,11 @@ func TestPerQReveal(t *testing.T) {
 	h.ServeHTTP(joinRec, joinReq)
 	guestCookies := joinRec.Result().Cookies()
 
-	// Both answer Q1
+	// Host opens answer sheet, then both answer Q1
+	openReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(openReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), openReq)
+
 	h1 := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"2"}}.Encode()))
 	h1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	addCookies(h1, hostCookies)
@@ -815,7 +828,11 @@ func TestApplyKeyMetrics(t *testing.T) {
 	h.ServeHTTP(joinRec, joinReq)
 	guestCookies := joinRec.Result().Cookies()
 
-	// Host answers Q5=2 (right), Q6=1 (wrong), Q7="" (unanswered)
+	// Host opens answer sheet, then answers Q5=2 (right), Q6=1 (wrong), Q7="" (unanswered)
+	openReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(openReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), openReq)
+
 	hAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_5": {"2"}, "q_6": {"1"}, "q_7": {""}}.Encode()))
 	hAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	addCookies(hAns, hostCookies)
@@ -1130,5 +1147,184 @@ func TestLazyTimerExpiry(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Revealed Answers") {
 		t.Fatalf("expected expired timer to reveal round lazily, got %d:\n%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestSheetOpenGate checks that answer sheets stay hidden and blocked until the host opens them.
+func TestSheetOpenGate(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Gate Room", "screen", "1234", true)
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"MemberA"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	// Before opening: host sees Open Answer Sheet button, guest sees no inputs or Open button.
+	hSheet := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(hSheet, hostCookies)
+	hRec := httptest.NewRecorder()
+	h.ServeHTTP(hRec, hSheet)
+	if !strings.Contains(hRec.Body.String(), "Open Answer Sheet") || strings.Contains(hRec.Body.String(), "Submit Final") {
+		t.Fatalf("expected closed sheet with host button, got:\n%s", hRec.Body.String())
+	}
+
+	gSheet := httptest.NewRequest(http.MethodGet, "/r/"+code+"/partials/sheet", nil)
+	addCookies(gSheet, guestCookies)
+	gRec := httptest.NewRecorder()
+	h.ServeHTTP(gRec, gSheet)
+	if strings.Contains(gRec.Body.String(), "Open Answer Sheet") || strings.Contains(gRec.Body.String(), `name="q_1"`) {
+		t.Fatalf("expected closed sheet without inputs for guest, got:\n%s", gRec.Body.String())
+	}
+
+	// Answering before open is rejected with 409; non-host opening is rejected with 403.
+	earlyAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"1"}}.Encode()))
+	earlyAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(earlyAns, guestCookies)
+	earlyRec := httptest.NewRecorder()
+	h.ServeHTTP(earlyRec, earlyAns)
+	if earlyRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 before sheet opens, got %d", earlyRec.Code)
+	}
+
+	guestOpen := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(guestOpen, guestCookies)
+	guestOpenRec := httptest.NewRecorder()
+	h.ServeHTTP(guestOpenRec, guestOpen)
+	if guestOpenRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-host opening sheet, got %d", guestOpenRec.Code)
+	}
+
+	// Host opens sheet -> inputs visible and answers accepted.
+	hostOpen := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(hostOpen, hostCookies)
+	openRec := httptest.NewRecorder()
+	h.ServeHTTP(openRec, hostOpen)
+	if openRec.Code != http.StatusOK || !strings.Contains(openRec.Body.String(), "Submit Final") {
+		t.Fatalf("expected open sheet after host click, got %d:\n%s", openRec.Code, openRec.Body.String())
+	}
+
+	okAns := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"2"}}.Encode()))
+	okAns.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(okAns, guestCookies)
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okAns)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after sheet opens, got %d", okRec.Code)
+	}
+}
+
+// TestSubmitFinalLock checks that Submit Final locks both answered and empty sheets against edits.
+func TestSubmitFinalLock(t *testing.T) {
+	srv, _, _ := newTestAppServer(t)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Lock Room", "screen", "1234", true)
+
+	openReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/sheet/open", nil)
+	addCookies(openReq, hostCookies)
+	h.ServeHTTP(httptest.NewRecorder(), openReq)
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/join", strings.NewReader(url.Values{"display_name": {"EmptyGuest"}, "pin": {"1234"}}.Encode()))
+	joinReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	guestCookies := joinRec.Result().Cookies()
+
+	// Host submits final with an answer -> locked UI and 409 on edits.
+	subReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"2"}, "lock": {"1"}}.Encode()))
+	subReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(subReq, hostCookies)
+	subRec := httptest.NewRecorder()
+	h.ServeHTTP(subRec, subReq)
+	if subRec.Code != http.StatusOK || !strings.Contains(subRec.Body.String(), "Submitted · Locked") || strings.Contains(subRec.Body.String(), "Submit Final") {
+		t.Fatalf("expected locked sheet after Submit Final, got %d:\n%s", subRec.Code, subRec.Body.String())
+	}
+
+	retryReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"3"}}.Encode()))
+	retryReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(retryReq, hostCookies)
+	retryRec := httptest.NewRecorder()
+	h.ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 editing after Submit Final, got %d", retryRec.Code)
+	}
+
+	// Guest clicks Submit Final with zero answers -> sentinel lock still blocks later edits.
+	emptySub := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"lock": {"1"}}.Encode()))
+	emptySub.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(emptySub, guestCookies)
+	emptyRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyRec, emptySub)
+	if emptyRec.Code != http.StatusOK || !strings.Contains(emptyRec.Body.String(), "Submitted · Locked") {
+		t.Fatalf("expected locked sheet after empty Submit Final, got %d", emptyRec.Code)
+	}
+
+	lateReq := httptest.NewRequest(http.MethodPost, "/r/"+code+"/answers", strings.NewReader(url.Values{"q_1": {"1"}}.Encode()))
+	lateReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	addCookies(lateReq, guestCookies)
+	lateRec := httptest.NewRecorder()
+	h.ServeHTTP(lateRec, lateReq)
+	if lateRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 after empty Submit Final, got %d", lateRec.Code)
+	}
+}
+
+// TestBlobDirectPut verifies POST /r/{code}/docs uploads directly to Vercel Blob when configured.
+func TestBlobDirectPut(t *testing.T) {
+	var putPath string
+	var blobSrv *httptest.Server
+	blobSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			putPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"url":"` + blobSrv.URL + r.URL.Path + `"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer blobSrv.Close()
+
+	tmp := t.TempDir()
+	conn, err := db.Open(filepath.Join(tmp, "direct.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	cfg := config.Config{
+		Addr:        ":0",
+		DBPath:      filepath.Join(tmp, "direct.db"),
+		UploadDir:   filepath.Join(tmp, "uploads"),
+		BlobToken:   "vercel_blob_rw_test",
+		DocMaxBytes: 20 << 20,
+	}
+	ts := store.NewTestStore(conn)
+	rs := store.NewRoomStore(conn)
+	srv, err := server.New(cfg, ts, rs, realtime.NewHub(rs, ts))
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	srv.SetBlobBaseURL(blobSrv.URL)
+	h := srv.Handler()
+	code, hostCookies := createRoomViaHTTP(t, h, "Direct Blob", "screen", "1234", true)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, _ := mw.CreateFormFile("files", "notes.pdf")
+	_, _ = fw.Write([]byte("%PDF-1.4\nhello"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/r/"+code+"/docs", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	addCookies(req, hostCookies)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "doc-canvas") {
+		t.Fatalf("expected 200 doc-canvas from direct blob upload, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.HasPrefix(putPath, "/room_docs/"+code+"/") {
+		t.Fatalf("expected PUT to /room_docs/%s/..., got %q", code, putPath)
 	}
 }

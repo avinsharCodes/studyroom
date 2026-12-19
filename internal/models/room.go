@@ -53,6 +53,7 @@ type SheetConfig struct {
 	OptionCount         int               `json:"option_count,omitempty"`
 	AllowEditOnLock     bool              `json:"allow_edit_until_reveal"`
 	LockOnSelect        bool              `json:"lock_on_select,omitempty"`
+	SheetOpen           bool              `json:"sheet_open,omitempty"`
 	RevealMode          string            `json:"reveal_mode,omitempty"` // "end" | "per_question"
 	ActiveQuestionIndex int               `json:"active_question_index,omitempty"`
 	RevealedQuestions   map[string]bool   `json:"revealed_questions,omitempty"`

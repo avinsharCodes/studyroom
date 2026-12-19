@@ -7,21 +7,28 @@
 {{if .SheetBlocked}}
   <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
     <h2 style="margin:0;">Answer Sheet</h2>
-    <span class="badge badge-warn">Waiting to Start</span>
+    <span class="badge badge-warn">Closed</span>
   </div>
   <div class="panel-subtle">
     <p style="margin:0 0 0.65rem;">{{.SheetBlockReason}}</p>
-    {{if and .IsHost (gt .PendingTimerSec 0)}}
-    <button type="button" class="btn btn-primary btn-sm"
-      hx-post="/r/{{.Room.Code}}/timer/start"
-      hx-target="#timer-controls"
-      hx-swap="outerHTML">Start Timer &amp; Unlock Sheet</button>
+    {{if .IsHost}}
+      {{if gt .PendingTimerSec 0}}
+      <button type="button" class="btn btn-primary btn-sm"
+        hx-post="/r/{{.Room.Code}}/timer/start"
+        hx-target="#timer-controls"
+        hx-swap="outerHTML">Start Timer &amp; Open Sheet</button>
+      {{else if or (ne .Room.Mode "test") (ne .Room.ActiveTestID "")}}
+      <button type="button" class="btn btn-primary btn-sm"
+        hx-post="/r/{{.Room.Code}}/sheet/open"
+        hx-target="#answer-sheet-pane"
+        hx-swap="innerHTML">Open Answer Sheet</button>
+      {{end}}
     {{end}}
   </div>
 {{else if and .IsPerQuestion .ActiveQuestion}}
   {{$sq := .ActiveQuestion}}
   {{$cur := index $.MyAnswers $sq.Key}}
-  {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+  {{$isLocked := or $.MyLocked (and $.LockOnSelect (ne $cur ""))}}
 
   <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
     <div>
@@ -29,10 +36,16 @@
       <span class="muted tabular" style="font-size:0.82rem;">Answered {{$sq.Label}}: {{.ActiveQAnsweredCount}} / {{len .Admitted}}</span>
     </div>
     <div class="btn-row">
+      {{if .MyLocked}}<span class="badge badge-success">Submitted · Locked</span>{{end}}
       {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
       <span class="badge badge-accent">Per-Question</span>
     </div>
   </div>
+  {{if .MyLocked}}
+  <div class="panel-subtle" style="margin-bottom:0.75rem; font-size:0.86rem;">
+    Your final answers have been submitted and locked. Waiting for the host to reveal.
+  </div>
+  {{end}}
 
   <form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
     <div class="sheet-row">
@@ -48,8 +61,8 @@
         <div class="mcq-options">
           {{range $opt := $sq.Options}}
           <label class="mcq-chip">
-            <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{end}}
-              hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
+            <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{else}}
+              hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form" hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{end}}>
             <span>{{$opt}}</span>
           </label>
           {{end}}
@@ -57,12 +70,12 @@
       {{else if eq $sq.Type "numeric"}}
         <div style="display:flex; gap:0.4rem;">
           <input type="number" step="any" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Number..." {{if $isLocked}}readonly{{end}}>
-          <button type="submit" class="btn btn-secondary btn-sm">Submit</button>
+          {{if not $isLocked}}<button type="submit" class="btn btn-secondary btn-sm">Submit</button>{{end}}
         </div>
       {{else}}
         <div style="display:flex; gap:0.4rem;">
           <input type="text" name="q_{{$sq.Key}}" value="{{$cur}}" placeholder="Type answer..." {{if $isLocked}}readonly{{end}}>
-          <button type="submit" class="btn btn-secondary btn-sm">Submit</button>
+          {{if not $isLocked}}<button type="submit" class="btn btn-secondary btn-sm">Submit</button>{{end}}
         </div>
       {{end}}
     </div>
@@ -195,10 +208,16 @@
   <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
     <h2 style="margin:0;">Your Answer Sheet</h2>
     <div class="btn-row">
+      {{if .MyLocked}}<span class="badge badge-success">Submitted · Locked</span>{{end}}
       {{if .LockOnSelect}}<span class="badge badge-warn">Strict Lock</span>{{end}}
       <span class="badge">Blind Mode</span>
     </div>
   </div>
+  {{if .MyLocked}}
+  <div class="panel-subtle" style="margin-bottom:0.75rem; font-size:0.86rem;">
+    Your final answers have been submitted and locked. Waiting for the host to reveal.
+  </div>
+  {{end}}
 
   <form hx-post="/r/{{.Room.Code}}/answers" hx-target="#answer-sheet-pane" hx-swap="innerHTML">
     {{if and (eq .Room.Mode "test") .ActiveTest}}
@@ -206,7 +225,7 @@
         <div class="muted" style="font-size:0.82rem; font-weight:600; margin-bottom:0.4rem;">{{$sec.Title}}</div>
         {{range $q := $sec.Questions}}
         {{$cur := index $.MyAnswers $q.ID}}
-        {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+        {{$isLocked := or $.MyLocked (and $.LockOnSelect (ne $cur ""))}}
         <div class="sheet-row">
           <div class="sheet-row-head">
             <strong>{{$q.ID}}</strong>
@@ -221,9 +240,9 @@
               {{range $oi, $opt := $q.Options}}
               {{$val := printf "%d" (add1 $oi)}}
               <label class="mcq-chip">
-                <input type="radio" name="q_{{$q.ID}}" value="{{$val}}" {{if eq $cur $val}}checked{{end}} {{if $isLocked}}disabled{{end}}
+                <input type="radio" name="q_{{$q.ID}}" value="{{$val}}" {{if eq $cur $val}}checked{{end}} {{if $isLocked}}disabled{{else}}
                   hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
-                  {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+                  {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}{{end}}>
                 <span>{{add1 $oi}}</span>
               </label>
               {{end}}
@@ -249,7 +268,7 @@
     {{else}}
       {{range $sq := .Room.Sheet.Questions}}
       {{$cur := index $.MyAnswers $sq.Key}}
-      {{$isLocked := and $.LockOnSelect (ne $cur "")}}
+      {{$isLocked := or $.MyLocked (and $.LockOnSelect (ne $cur ""))}}
       <div class="sheet-row">
         <div class="sheet-row-head">
           <strong class="tabular">{{$sq.Label}}</strong>
@@ -263,9 +282,9 @@
           <div class="mcq-options">
             {{range $opt := $sq.Options}}
             <label class="mcq-chip">
-              <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{end}}
+              <input type="radio" name="q_{{$sq.Key}}" value="{{$opt}}" {{if eq $cur $opt}}checked{{end}} {{if $isLocked}}disabled{{else}}
                 hx-post="/r/{{$.Room.Code}}/answers" hx-trigger="change" hx-include="closest form"
-                {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}>
+                {{if $.LockOnSelect}}hx-target="#answer-sheet-pane" hx-swap="innerHTML"{{else}}hx-swap="none"{{end}}{{end}}>
               <span>{{$opt}}</span>
             </label>
             {{end}}
@@ -289,10 +308,12 @@
       {{end}}
     {{end}}
 
+    {{if not .MyLocked}}
     <div class="btn-row" style="margin-top:0.85rem;">
       <button type="submit" class="btn btn-secondary" style="flex:1;">Save Draft</button>
       <button type="submit" name="lock" value="1" class="btn btn-primary" style="flex:1;">Submit Final</button>
     </div>
+    {{end}}
   </form>
 {{end}}
 

@@ -538,11 +538,32 @@ func (s *RoomStore) UpsertAnswer(ctx context.Context, roomCode string, round int
 	return err
 }
 
+// MarkParticipantSubmitted locks a participant's round answers, inserting a sentinel when none exist yet.
 func (s *RoomStore) MarkParticipantSubmitted(ctx context.Context, roomCode string, round int, participantID string) error {
-	_, err := s.db.exec(
+	code := strings.ToUpper(strings.TrimSpace(roomCode))
+	now := time.Now().UTC()
+	res, err := s.db.exec(
 		ctx,
 		`UPDATE room_submissions SET is_marked_submitted = 1, updated_at = ? WHERE room_code = ? AND round_number = ? AND participant_id = ?`,
-		time.Now().UTC(), strings.ToUpper(roomCode), round, participantID,
+		now, code, round, participantID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	id, err := models.RandomToken(8)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.exec(
+		ctx,
+		`INSERT INTO room_submissions (id, room_code, round_number, participant_id, question_key, answer_value, is_marked_submitted, updated_at)
+		 VALUES (?, ?, ?, ?, '__submitted__', '', 1, ?)
+		 ON CONFLICT(room_code, round_number, participant_id, question_key)
+		 DO UPDATE SET is_marked_submitted = 1, updated_at = excluded.updated_at`,
+		id, code, round, participantID, now,
 	)
 	return err
 }
@@ -934,7 +955,7 @@ func (s *RoomStore) AdvanceSectionIfMatch(ctx context.Context, roomCode string, 
 func (s *RoomStore) ListCompletedRounds(ctx context.Context, roomCode string, currentRound int) ([]RoundSummary, error) {
 	rows, err := s.db.query(
 		ctx,
-		`SELECT round_number, COUNT(*), COUNT(DISTINCT participant_id), MAX(updated_at)
+		`SELECT round_number, SUM(CASE WHEN question_key != '__submitted__' THEN 1 ELSE 0 END), COUNT(DISTINCT participant_id), MAX(updated_at)
 		 FROM room_submissions WHERE room_code = ? AND round_number < ? GROUP BY round_number ORDER BY round_number DESC`,
 		strings.ToUpper(roomCode), currentRound,
 	)

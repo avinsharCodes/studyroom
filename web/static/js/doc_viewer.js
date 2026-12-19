@@ -374,6 +374,18 @@
     }
   });
 
+  // Read a human-readable error message from a failed fetch response.
+  async function readErrMsg(resp, fallback) {
+    var txt = "";
+    try { txt = await resp.text(); } catch (_) {}
+    if (!txt) return fallback;
+    try {
+      var parsed = JSON.parse(txt);
+      if (parsed && parsed.error) return String(parsed.error);
+    } catch (_) {}
+    return txt.trim();
+  }
+
   // Upload a single File directly to Vercel Blob using an HMAC ticket + client token.
   async function putToVercelBlob(item, file) {
     var tokResp = await fetch("/api/blob-upload", {
@@ -382,7 +394,7 @@
       body: JSON.stringify({ ticket: item.ticket })
     });
     if (!tokResp.ok) {
-      throw new Error(await tokResp.text() || "failed to get blob upload token");
+      throw new Error("blob-upload (" + tokResp.status + "): " + await readErrMsg(tokResp, "token error"));
     }
     var tokData = await tokResp.json();
     var encodedPath = item.pathname.split("/").map(encodeURIComponent).join("/");
@@ -396,12 +408,25 @@
       body: file
     });
     if (!putResp.ok) {
-      throw new Error(await putResp.text() || "direct blob upload failed");
+      throw new Error("blob PUT (" + putResp.status + "): " + await readErrMsg(putResp, "direct upload failed"));
     }
     return putResp.json();
   }
 
-  // Intercept room study file uploads: use Vercel Blob direct upload in cloud or HTMX multipart locally.
+  // Swap stage HTML after a direct fetch upload and re-bind viewer/HTMX handlers.
+  function applyStageHTML(html, input) {
+    var stageBody = document.getElementById("room-stage-body");
+    if (stageBody) {
+      stageBody.innerHTML = html;
+      if (window.htmx) window.htmx.process(stageBody);
+    }
+    if (input) input.value = "";
+    window.initRoomDocViewer();
+    document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
+    if (window.studyToast) window.studyToast("Study file ready");
+  }
+
+  // Intercept room study file uploads: Go upload for local or <=3.5MB blob batches, browser-to-Blob for >3.5MB.
   document.addEventListener("submit", async function (ev) {
     var form = ev.target;
     if (!form || !form.matches || !form.matches("form[data-doc-form]")) return;
@@ -418,7 +443,9 @@
     var roomCode = form.getAttribute("data-room-code") || "";
     var maxMB = parseInt(form.getAttribute("data-max-mb") || "20", 10);
     var files = Array.prototype.slice.call(input.files);
+    var totalBytes = 0;
     for (var i = 0; i < files.length; i++) {
+      totalBytes += files[i].size;
       if (files[i].size > maxMB * 1024 * 1024) {
         if (window.studyToast) window.studyToast(files[i].name + " exceeds " + maxMB + " MB limit");
         input.value = "";
@@ -434,7 +461,7 @@
         body: JSON.stringify({ files: meta })
       });
       if (!tResp.ok) {
-        throw new Error(await tResp.text() || "upload validation failed");
+        throw new Error("ticket (" + tResp.status + "): " + await readErrMsg(tResp, "upload validation failed"));
       }
       var plan = await tResp.json();
       if (plan.mode !== "blob") {
@@ -445,6 +472,22 @@
       }
 
       if (window.studyToast) window.studyToast("Uploading " + files.length + " file(s)...");
+      // Keep small batches under Vercel's 4.5MB serverless body limit via direct Go -> Blob PUT.
+      if (totalBytes <= 3.5 * 1024 * 1024) {
+        var fd = new FormData();
+        for (var j = 0; j < files.length; j++) fd.append("files", files[j]);
+        var upResp = await fetch("/r/" + roomCode + "/docs", {
+          method: "POST",
+          credentials: "same-origin",
+          body: fd
+        });
+        if (!upResp.ok) {
+          throw new Error("upload (" + upResp.status + "): " + await readErrMsg(upResp, "upload failed"));
+        }
+        applyStageHTML(await upResp.text(), input);
+        return;
+      }
+
       var committed = [];
       for (var k = 0; k < plan.items.length; k++) {
         var res = await putToVercelBlob(plan.items[k], files[k]);
@@ -460,18 +503,9 @@
         body: JSON.stringify({ files: committed })
       });
       if (!cResp.ok) {
-        throw new Error(await cResp.text() || "failed activating uploaded file");
+        throw new Error("commit (" + cResp.status + "): " + await readErrMsg(cResp, "failed activating uploaded file"));
       }
-      var html = await cResp.text();
-      var stageBody = document.getElementById("room-stage-body");
-      if (stageBody) {
-        stageBody.innerHTML = html;
-        if (window.htmx) window.htmx.process(stageBody);
-      }
-      input.value = "";
-      window.initRoomDocViewer();
-      document.dispatchEvent(new CustomEvent("htmx:afterSwap"));
-      if (window.studyToast) window.studyToast("Study file ready");
+      applyStageHTML(await cResp.text(), input);
     } catch (err) {
       if (window.studyToast) window.studyToast(err.message || "Upload failed");
       input.value = "";

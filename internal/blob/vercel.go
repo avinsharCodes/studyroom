@@ -42,7 +42,7 @@ func New(token string) *Client {
 	return &Client{
 		token:   trimmed,
 		baseURL: defaultBaseURL,
-		http:    &http.Client{Timeout: 15 * time.Second},
+		http:    &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
@@ -113,6 +113,44 @@ func (c *Client) FetchHead(ctx context.Context, blobURL string, limit int) ([]by
 		return nil, fmt.Errorf("blob fetch status %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, int64(limit)))
+}
+
+// Put uploads raw file bytes directly to Vercel Blob using BLOB_READ_WRITE_TOKEN.
+func (c *Client) Put(ctx context.Context, path, contentType string, data []byte) (string, error) {
+	if c == nil || c.token == "" {
+		return "", errors.New("blob client not configured")
+	}
+	parts := strings.Split(strings.TrimLeft(path, "/"), "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	target := c.baseURL + "/" + strings.Join(parts, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("x-api-version", "7")
+	req.Header.Set("x-add-random-suffix", "0")
+	if strings.TrimSpace(contentType) != "" {
+		req.Header.Set("x-content-type", strings.TrimSpace(contentType))
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("blob put status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || strings.TrimSpace(out.URL) == "" {
+		return "", fmt.Errorf("blob put missing url: %s", strings.TrimSpace(string(body)))
+	}
+	return out.URL, nil
 }
 
 // DeleteURLs removes one or more uploaded blob URLs from Vercel Blob storage.

@@ -152,7 +152,8 @@ func TestE2E_HostCreatesRoomAdmitsGuestCollectsBlindAnswersAndReveals(t *testing
 	}
 	defer wsConn.CloseNow()
 
-	// Both answer blindly
+	// Host opens answer sheet, then both answer blindly
+	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/sheet/open", url.Values{})
 	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"2"}, "q_2": {"3"}, "lock": {"1"}})
 	mustPostForm(t, guest, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"4"}, "q_2": {"3"}, "lock": {"1"}})
 
@@ -333,7 +334,8 @@ func TestDocAndPerQFlow(t *testing.T) {
 		t.Fatal("expected unauthenticated stranger to be blocked from room docs")
 	}
 
-	// 5. Host & guest answer Q1, host reveals Q1 with official key, then advances to Q2
+	// 5. Host opens answer sheet, both answer Q1, host reveals Q1 with official key, then advances to Q2
+	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/sheet/open", url.Values{})
 	mustPostForm(t, host, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"2"}, "lock": {"1"}})
 	mustPostForm(t, guest, tsrv.URL+"/r/"+code+"/answers", url.Values{"q_1": {"3"}, "lock": {"1"}})
 

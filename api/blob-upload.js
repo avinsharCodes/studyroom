@@ -3,8 +3,13 @@ import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
 
 // Verifies a Go-issued HMAC upload ticket and mints a scoped Vercel Blob client token (<= 20 MB).
 export default async function handler(req, res) {
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    return res.status(204).end();
+  }
   if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'method not allowed' });
+    res.setHeader('Allow', 'POST, OPTIONS');
+    return res.status(405).json({ error: `method not allowed (${req.method})` });
   }
   const rwToken = (process.env.BLOB_READ_WRITE_TOKEN || '').trim();
   if (!rwToken) {

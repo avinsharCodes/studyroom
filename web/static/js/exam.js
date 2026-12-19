@@ -59,7 +59,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ticket: plan.ticket })
       });
-      if (!tokResp.ok) throw new Error(await tokResp.text() || "token error");
+      if (!tokResp.ok) throw new Error("blob-upload (" + tokResp.status + "): " + (await tokResp.text() || "token error"));
       var tokData = await tokResp.json();
       var encodedPath = plan.pathname.split("/").map(encodeURIComponent).join("/");
       var putResp = await fetch("https://blob.vercel-storage.com/" + encodedPath, {

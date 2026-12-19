@@ -10,8 +10,9 @@
   },
   "routes": [
     {
-      "src": "/api/blob-upload",
-      "dest": "/api/blob-upload.js"
+      "src": "/api/blob-upload/?",
+      "methods": ["POST", "OPTIONS"],
+      "dest": "/api/blob-upload"
     },
     {
       "src": "/(.*)",

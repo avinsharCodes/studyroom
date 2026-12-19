@@ -62,6 +62,7 @@ func (s *Server) registerPageAndRoomRoutes() {
 
 	s.mux.HandleFunc("POST /r/{code}/timer/start", s.handleStartTimer)
 	s.mux.HandleFunc("POST /r/{code}/timer/stop", s.handleStopTimer)
+	s.mux.HandleFunc("POST /r/{code}/sheet/open", s.handleOpenSheet)
 
 	s.mux.HandleFunc("GET /r/{code}/partials/waiting", s.handlePartialWaiting)
 	s.mux.HandleFunc("GET /r/{code}/partials/participants", s.handlePartialParticipants)
@@ -574,7 +575,8 @@ func (s *Server) handleStartTestRound(w http.ResponseWriter, r *http.Request) {
 			dur = rec.Definition.Sections[0].DurationSeconds
 		}
 	}
-	// Leave timer_ends_at empty until host manually clicks Start Timer.
+	// Leave timer_ends_at empty and answer sheet closed until host starts it manually.
+	room.Sheet.SheetOpen = false
 	if err := s.rooms.StartNextRound(r.Context(), room.Code, "test", rec.ID, room.Sheet, 0); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -645,6 +647,11 @@ func (s *Server) handleSaveRoomAnswers(w http.ResponseWriter, r *http.Request) {
 	}
 	if locked, msg := sheetLockedUntilStart(room, activeTest); locked {
 		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	statuses, _ := s.rooms.GetSubmissionStatuses(r.Context(), room.Code, room.RoundNumber)
+	if statuses[p.ID].IsLocked {
+		http.Error(w, "Your final answers are already submitted and locked.", http.StatusConflict)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -920,15 +927,36 @@ func (s *Server) handleStartTimer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deadline := time.Now().UTC().Add(time.Duration(durSec) * time.Second)
-	if err := s.rooms.SetTimer(r.Context(), room.Code, &deadline); err != nil {
+	room.Sheet.SheetOpen = true
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, room.Sheet, &deadline, false); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	s.hub.StartSectionTimer(room.Code, room.RoundNumber, room.ActiveSectionIndex, deadline)
-	s.hub.BroadcastSync(room.Code, "stage", "sheet")
+	s.hub.BroadcastSync(room.Code, "stage", "sheet", "participants")
 
 	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
 	s.renderTimerUpdate(w, r, updated, host)
+}
+
+// handleOpenSheet lets the host explicitly open the answer sheet for viewing and submission.
+func (s *Server) handleOpenSheet(w http.ResponseWriter, r *http.Request) {
+	room, host, ok := s.requireHost(w, r)
+	if !ok {
+		return
+	}
+	if room.Phase != "active" {
+		http.Error(w, "answer sheet can only open during an active round", http.StatusConflict)
+		return
+	}
+	room.Sheet.SheetOpen = true
+	if err := s.rooms.UpdateSheetConfig(r.Context(), room.Code, room.Sheet, room.TimerEndsAt, false); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.hub.BroadcastSync(room.Code, "sheet", "participants")
+	updated, _ := s.rooms.GetRoom(r.Context(), room.Code)
+	s.renderSheetPartial(w, r, updated, host)
 }
 
 // handleStopTimer cancels the active countdown timer without clearing the configured duration.
@@ -1130,31 +1158,57 @@ func (s *Server) handleRoomDocsUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upload one PDF or Markdown file at a time (or multiple images)", http.StatusBadRequest)
 		return
 	}
-	dir := s.docDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
 	nowSec := time.Now().UTC().Unix()
 	var docs []models.RoomDocFile
-	for _, it := range items {
-		tok, err := models.RandomToken(12)
-		if err != nil {
+	if s.blob != nil {
+		var uploaded []string
+		for _, it := range items {
+			tok, err := models.RandomToken(12)
+			if err != nil {
+				_ = s.blob.DeleteURLs(r.Context(), uploaded)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, mime := docKindAndMIME(it.ext)
+			path := "room_docs/" + room.Code + "/" + tok + it.ext
+			blobURL, err := s.blob.Put(r.Context(), path, mime, it.data)
+			if err != nil {
+				_ = s.blob.DeleteURLs(r.Context(), uploaded)
+				http.Error(w, "blob upload failed: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			uploaded = append(uploaded, blobURL)
+			docs = append(docs, models.RoomDocFile{
+				StoredName:   blobURL,
+				OriginalName: it.name,
+				Kind:         it.kind,
+				UploadedAt:   nowSec,
+			})
+		}
+	} else {
+		dir := s.docDir()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		stored := tok + it.ext
-		if err := os.WriteFile(filepath.Join(dir, stored), it.data, 0o644); err != nil {
-			http.Error(w, "failed writing uploaded file", http.StatusInternalServerError)
-			return
+		for _, it := range items {
+			tok, err := models.RandomToken(12)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			stored := tok + it.ext
+			if err := os.WriteFile(filepath.Join(dir, stored), it.data, 0o644); err != nil {
+				http.Error(w, "failed writing uploaded file", http.StatusInternalServerError)
+				return
+			}
+			docs = append(docs, models.RoomDocFile{
+				StoredName:   stored,
+				OriginalName: it.name,
+				Kind:         it.kind,
+				UploadedAt:   nowSec,
+			})
 		}
-		docs = append(docs, models.RoomDocFile{
-			StoredName:   stored,
-			OriginalName: it.name,
-			Kind:         it.kind,
-			UploadedAt:   nowSec,
-		})
 	}
 	s.removeDocs(room.Docs)
 	if err := s.rooms.SetRoomDocs(r.Context(), room.Code, docs); err != nil {
@@ -1713,10 +1767,12 @@ func (s *Server) buildRoomViewData(r *http.Request, room store.RoomRecord, viewe
 		return nil, err
 	}
 	myAnswers := make(map[string]string)
-	myLocked := false
+	myLocked := statuses[viewer.ID].IsLocked
 	for _, sub := range subs {
 		if sub.ParticipantID == viewer.ID {
-			myAnswers[sub.QuestionKey] = sub.AnswerValue
+			if sub.QuestionKey != "__submitted__" {
+				myAnswers[sub.QuestionKey] = sub.AnswerValue
+			}
 			if sub.IsMarkedSubmitted {
 				myLocked = true
 			}
@@ -2116,7 +2172,7 @@ func pendingSec(room store.RoomRecord, test *store.TestRecord) int {
 	return room.Sheet.DurationSeconds
 }
 
-// sheetLockedUntilStart blocks answering and submission until a pending test or configured timer starts.
+// sheetLockedUntilStart blocks viewing/answering until the host opens the sheet or starts a pending test/timer.
 func sheetLockedUntilStart(room store.RoomRecord, test *store.TestRecord) (bool, string) {
 	if room.Phase == "revealed" {
 		return false, ""
@@ -2125,7 +2181,10 @@ func sheetLockedUntilStart(room store.RoomRecord, test *store.TestRecord) (bool,
 		return true, "Waiting for the host to launch the test. The answer sheet will appear when the test starts."
 	}
 	if room.Phase == "active" && room.TimerEndsAt == nil && pendingSec(room, test) > 0 {
-		return true, "Waiting for the host to start the timer. Answer entry and submission will unlock once the timer starts."
+		return true, "Waiting for the host to start the timer. The answer sheet will open once the timer starts."
+	}
+	if room.Phase == "active" && !room.Sheet.SheetOpen {
+		return true, "Waiting for the host to open the answer sheet. Answers cannot be viewed or entered until it opens."
 	}
 	return false, ""
 }
