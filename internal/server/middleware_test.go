@@ -103,11 +103,22 @@ func TestServer_ServesEmbeddedStaticAndSecurityHeaders(t *testing.T) {
 	if rec.Header().Get("Content-Security-Policy") == "" {
 		t.Fatal("expected Content-Security-Policy header on responses")
 	}
-	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "worker-src") {
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "worker-src") {
 		t.Fatal("expected Content-Security-Policy to include worker-src for PDF.js worker")
 	}
+	if !strings.Contains(csp, "font-src 'self' data: blob:") {
+		t.Fatalf("expected Content-Security-Policy to include font-src 'self' data: blob:, got %q", csp)
+	}
 
-	for _, asset := range []string{"/static/js/hardening.js", "/static/js/pdf.min.js", "/static/js/pdf.worker.min.js", "/static/js/doc_viewer.js"} {
+	for _, asset := range []string{
+		"/static/js/hardening.js",
+		"/static/js/pdf.min.js",
+		"/static/js/pdf.worker.min.js",
+		"/static/js/doc_viewer.js",
+		"/static/pdfjs/cmaps/UniJIS-UTF16-H.bcmap",
+		"/static/pdfjs/standard_fonts/FoxitSerif.pfb",
+	} {
 		aReq := httptest.NewRequest(http.MethodGet, asset, nil)
 		aRec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(aRec, aReq)

@@ -888,3 +888,12 @@ hr.divider {
   -webkit-user-select: none;
   pointer-events: none;
 }
+
+#doc-stage-wrap[data-doc-kind="pdf"] #doc-canvas {
+  background: #ffffff;
+  transition: filter 0.18s ease;
+}
+
+[data-theme="dark"] #doc-stage-wrap[data-doc-kind="pdf"] #doc-canvas {
+  filter: invert(0.91) hue-rotate(180deg) brightness(0.98) contrast(0.96);
+}

@@ -176,6 +176,25 @@
     return Math.min(2.5, Math.max(0.4, avail / naturalW));
   }
 
+  // Paint a readable message on #doc-canvas when a study file fails to load or render.
+  function drawDocError(msg) {
+    var canvas = el("doc-canvas");
+    if (!canvas) return;
+    var ctx = canvas.getContext("2d");
+    var colors = themeColors();
+    canvas.width = 640;
+    canvas.height = 180;
+    canvas.style.width = "100%";
+    canvas.style.height = "auto";
+    ctx.fillStyle = colors.bg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = colors.text;
+    ctx.font = '600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(msg, canvas.width / 2, canvas.height / 2);
+  }
+
   async function renderCurrentPage() {
     var canvas = el("doc-canvas");
     if (!canvas) return;
@@ -196,9 +215,17 @@
       canvas.height = Math.floor(vp.height);
       canvas.style.width = Math.floor(vp.width / dpr) + "px";
       canvas.style.height = Math.floor(vp.height / dpr) + "px";
-      var task = pdfPage.render({ canvasContext: ctx, viewport: vp });
+      var task = pdfPage.render({ canvasContext: ctx, viewport: vp, background: "#ffffff" });
       state.activeTask = task;
-      try { await task.promise; } catch (e) {}
+      try {
+        await task.promise;
+      } catch (e) {
+        if (e && e.name === "RenderingCancelledException") return;
+        console.error("PDF page render failed:", e);
+        var rMsg = "Failed rendering PDF page: " + (e && e.message ? e.message : "unknown error");
+        drawDocError(rMsg);
+        if (window.studyToast) window.studyToast(rMsg);
+      }
       updateControls();
       return;
     }
@@ -322,6 +349,7 @@
     var docsRaw = wrap.getAttribute("data-docs") || "[]";
     var canvas = el("doc-canvas");
     if (roomCode === state.roomCode && docsRaw === state.docsKey && state.totalPages > 0) {
+      wrap.dataset.docKind = state.kind;
       if (canvas && canvas.dataset.rendered !== "1") {
         canvas.dataset.rendered = "1";
         updateControls();
@@ -340,14 +368,37 @@
     if (!docs || docs.length === 0) return;
 
     state.kind = docs[0].kind;
+    wrap.dataset.docKind = state.kind;
     var saved = loadSavedPage();
 
     if (state.kind === "pdf") {
-      if (!window.pdfjsLib) return;
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/static/js/pdf.worker.min.js";
-      var task = window.pdfjsLib.getDocument({ url: "/r/" + roomCode + "/docs/0" });
-      state.pdfDoc = await task.promise;
-      state.totalPages = state.pdfDoc.numPages || 1;
+      if (!window.pdfjsLib) {
+        drawDocError("PDF viewer library failed to load.");
+        return;
+      }
+      try {
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/static/js/pdf.worker.min.js";
+        var pdfResp = await fetch("/r/" + roomCode + "/docs/0", { credentials: "same-origin" });
+        if (!pdfResp.ok) {
+          throw new Error("PDF fetch failed (" + pdfResp.status + ")");
+        }
+        var pdfBytes = new Uint8Array(await pdfResp.arrayBuffer());
+        var task = window.pdfjsLib.getDocument({
+          data: pdfBytes,
+          cMapUrl: "/static/pdfjs/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/static/pdfjs/standard_fonts/",
+          isEvalSupported: false
+        });
+        state.pdfDoc = await task.promise;
+        state.totalPages = state.pdfDoc.numPages || 1;
+      } catch (e) {
+        console.error("PDF load failed:", e);
+        var lMsg = "Failed loading PDF: " + (e && e.message ? e.message : "unknown error");
+        drawDocError(lMsg);
+        if (window.studyToast) window.studyToast(lMsg);
+        return;
+      }
     } else if (state.kind === "image") {
       state.totalPages = docs.length;
     } else if (state.kind === "markdown") {

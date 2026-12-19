@@ -90,7 +90,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.blob.vercel-storage.com; worker-src 'self' blob:; media-src 'self' https: http:; connect-src 'self' ws: wss: https://blob.vercel-storage.com https://*.blob.vercel-storage.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none';")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.blob.vercel-storage.com; font-src 'self' data: blob:; worker-src 'self' blob:; media-src 'self' https: http:; connect-src 'self' ws: wss: https://blob.vercel-storage.com https://*.blob.vercel-storage.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none';")
 		next.ServeHTTP(w, r)
 	})
 }
